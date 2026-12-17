@@ -8,10 +8,10 @@ import { log } from "./log.mjs";
 export const TAVILY_ENDPOINT = "https://api.tavily.com/search";
 /** 单次 Tavily 搜索的超时上限（秒） */
 export const TAVILY_TIMEOUT = 15;
-/** 单条搜索结果正文截断长度（字符），兼顾信息密度与二轮总结速度 */
-export const TAVILY_MAX_SNIPPET = 1500;
-/** 单次 Tavily 搜索返回给模型的总字符上限 */
-export const TAVILY_MAX_TOTAL = 12000;
+/** 单条搜索结果正文截断长度（字符），兼顾信息密度、多轮稳定性与二轮总结速度 */
+export const TAVILY_MAX_SNIPPET = 1000;
+/** 单次 Tavily 搜索返回给模型的总字符上限（避免多轮叠加过长触发空回包或思考耗尽） */
+export const TAVILY_MAX_TOTAL = 8000;
 /** 默认和允许的返回条数范围 */
 export const TAVILY_DEFAULT_RESULTS = 7;
 export const TAVILY_MIN_RESULTS = 1;
@@ -175,14 +175,25 @@ export async function searchTavily(apiKey, args, { timeout = TAVILY_TIMEOUT, pol
 		budgetExhausted = true;
 	}
 
+	const fallbackBullets = [];
+	for (const item of items) {
+		if (fallbackBullets.length >= 3) break;
+		const title = normalizeText(item?.title);
+		const snippet = clipSnippet(item?.content, 180);
+		if (title && snippet) fallbackBullets.push(`${fallbackBullets.length + 1}. ${title}：${snippet}`);
+		else if (snippet) fallbackBullets.push(`${fallbackBullets.length + 1}. ${snippet}`);
+		else if (title) fallbackBullets.push(`${fallbackBullets.length + 1}. ${title}`);
+	}
+	const fallback = answer || fallbackBullets.join("\n");
+
 	const content = sections.length > 0 ? sections.join("\n\n") : "未找到相关搜索结果。";
-	return { content, citations, answer, count: items.length };
+	return { content, citations, answer, fallback, count: items.length };
 }
 
 /**
  * 构造 Tavily 搜索工具定义，挂载到工具注册表即可供模型调用。
  * @param {string} apiKey Tavily API Key
- * @returns {{name:string,description:string,parameters:object,execute:(args:object,ctx:{left?:()=>number,policy?:string})=>Promise<{content:string,citations:{title:string,url:string}[]}>}} 工具定义
+ * @returns {{name:string,description:string,parameters:object,execute:(args:object,ctx:{left?:()=>number,policy?:string})=>Promise<{content:string,citations:{title:string,url:string}[],fallback?:string}>}} 工具定义
  */
 export function createTavilyTool(apiKey) {
 	return {
@@ -205,7 +216,7 @@ export function createTavilyTool(apiKey) {
 			const timeout = Math.max(1, Math.min(TAVILY_TIMEOUT, remaining));
 			const result = await searchTavily(apiKey, args, { timeout, policy: ctx.policy });
 			log.info(`工具 ${TAVILY_TOOL_NAME} 完成：返回 ${result.count} 条结果`);
-			return { content: result.content, citations: result.citations };
+			return { content: result.content, citations: result.citations, ...(result.fallback && { fallback: result.fallback }) };
 		},
 	};
 }
@@ -219,8 +230,8 @@ export const toolSchema = ({ name, description, parameters }) => ({ name, descri
 
 /**
  * 创建可扩展工具注册表。后续接入其他 HTTP 工具（如中继给 Orca 发消息）时，只需按 { name, description, parameters, execute } 传入即可。
- * @param {{name:string,description:string,parameters:object,execute:(args:object,ctx:object)=>Promise<{content:string,citations?:object[],isError?:boolean}|string>}[]} [definitions] 工具列表
- * @returns {{list:object[],schemas:object[],has:(name:string)=>boolean,get:(name:string)=>object|undefined,execute:(call:{name:string,arguments?:object},ctx?:object)=>Promise<{content:string,citations:{title:string,url:string}[],isError:boolean}>}} 注册表
+ * @param {{name:string,description:string,parameters:object,execute:(args:object,ctx:object)=>Promise<{content:string,citations?:object[],isError?:boolean,fallback?:string}|string>}[]} [definitions] 工具列表
+ * @returns {{list:object[],schemas:object[],has:(name:string)=>boolean,get:(name:string)=>object|undefined,execute:(call:{name:string,arguments?:object},ctx?:object)=>Promise<{content:string,citations:{title:string,url:string}[],isError:boolean,fallback?:string}>}} 注册表
  */
 export function createToolRegistry(definitions = []) {
 	const map = new Map();
@@ -240,10 +251,12 @@ export function createToolRegistry(definitions = []) {
 			try {
 				const out = await tool.execute(call.arguments ?? {}, ctx);
 				if (typeof out === "string") return { content: out, citations: [], isError: false };
+				const fallback = typeof out?.fallback === "string" ? out.fallback.trim() : "";
 				return {
 					content: typeof out?.content === "string" ? out.content : JSON.stringify(out?.content ?? ""),
 					citations: Array.isArray(out?.citations) ? out.citations : [],
 					isError: out?.isError === true,
+					...(fallback && { fallback }),
 				};
 			} catch (error) {
 				const reason = failureText(error);

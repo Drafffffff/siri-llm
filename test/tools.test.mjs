@@ -5,6 +5,7 @@ import { bytesToBase64 } from "../src/bytes.mjs";
 import { defaultSystemPrompt, resolveConfig, resolveTavilyConfig } from "../src/config.mjs";
 import { IMAGE_TOOL } from "../src/image.mjs";
 import { MAX_CITATIONS, buildRequest, mergeAnnotations, parseResponse } from "../src/llm.mjs";
+import { setLogLevel } from "../src/log.mjs";
 import { MAX_TOOL_ROUNDS, converse, run } from "../src/main.mjs";
 import { renderShadowrocket } from "../src/module.mjs";
 import { readSettings } from "../src/settings.mjs";
@@ -783,4 +784,186 @@ test("converse：多轮工具回传完整透传思考模型元数据（Gemini ex
 		assert.equal(llm.requests.length, 2, tc.name);
 		tc.verify(llm.requests[1].body);
 	}
+});
+
+// ---------- 6. 空回包收口、重试、降级与诊断 ----------
+
+test("converse：满 MAX_TOOL_ROUNDS 后收口轮返回空文本（或拒收 tool_choice 后仍返回 toolCalls），自动去掉 tools 与 tool 历史用摘要收口重试并成功", async t => {
+	let searchIdx = 0;
+	const tavily = await startUpstream((req, res) => {
+		searchIdx++;
+		return reply(res, {
+			answer: `第${searchIdx}轮摘要：${req.body.query}`,
+			results: [{ title: `来源${searchIdx}`, url: `https://wrap.example.com/${searchIdx}`, content: `内容${searchIdx}` }],
+		});
+	});
+	t.after(() => tavily.close());
+
+	// 场景 A：第 3 次（tool_choice:"none"）模拟 Gemini 返回 content:null + finish_reason:"stop"
+	{
+		const llm = await startUpstream((_, res) => {
+			const n = llm.requests.length;
+			if (n <= 2) return reply(res, { choices: [{ finish_reason: "tool_calls", message: { content: null, tool_calls: [{ id: `w_${n}`, type: "function", function: { name: "tavily_search", arguments: JSON.stringify({ query: `事件${n}` }) } }] } }] });
+			if (n === 3) return reply(res, { choices: [{ finish_reason: "stop", message: { content: null } }], usage: { prompt_tokens: 900, completion_tokens: 0 } });
+			return reply(res, { choices: [{ finish_reason: "stop", message: { content: "无工具收口重试后的最终总结。" } }] });
+		});
+		t.after(() => llm.close());
+		surge.reset();
+		surge.route = url => (url === TAVILY_ENDPOINT ? `${tavily.url}/search` : url);
+
+		const logs = [];
+		const orig = console.log;
+		setLogLevel("INFO");
+		console.log = (...args) => logs.push(args.join(" "));
+		let outcome;
+		try {
+			const cfg = resolveConfig({ Provider: "relay", RelayURL: `${llm.url}/v1`, RelayModel: "gemini-4-hydrogen", RelayKey: "sk-secret-never-log", TavilySearch: "1", TavilyKey: "tvly-secret-never-log" });
+			outcome = await converse(cfg, [user("今天科技新闻")], Date.now());
+		} finally {
+			console.log = orig;
+			setLogLevel("OFF");
+		}
+
+		assert.equal(outcome.ok, true);
+		assert.equal(outcome.text, "无工具收口重试后的最终总结。");
+		assert.equal(llm.requests.length, 4);
+		assert.equal(llm.requests[2].body.tool_choice, "none");
+		// 第 4 次无工具收口重试：不带 tools / tool_choice，不含 role:"tool" 或 tool_calls，包含已查到的两轮资料
+		const retryBody = llm.requests[3].body;
+		assert.equal("tools" in retryBody, false, "收口重试不带 tools");
+		assert.equal("tool_choice" in retryBody, false, "收口重试不带 tool_choice");
+		assert.equal(
+			retryBody.messages.some(m => m.role === "tool" || m.tool_calls),
+			false,
+			"收口重试不含 tool 历史",
+		);
+		assert.match(retryBody.messages.at(-1).content, /第1轮摘要.*第2轮摘要/s);
+		assert.deepEqual(
+			outcome.annotations.map(item => item.url_citation.url),
+			["https://wrap.example.com/1", "https://wrap.example.com/2"],
+		);
+		const joinedLogs = logs.join("\n");
+		assert.match(joinedLogs, /finish_reason=stop/);
+		assert.ok(!joinedLogs.includes("sk-secret-never-log") && !joinedLogs.includes("tvly-secret-never-log"), "诊断日志绝不泄露密钥");
+	}
+
+	// 场景 B：满 2 轮后上游拒收 tool_choice:"none"（400），退回带 tools 后模型又吐第 3 轮 tool_calls + 空 content → 绝不报空，走无工具收口重试
+	{
+		searchIdx = 0;
+		const llm = await startUpstream((req, res) => {
+			if (req.body.tool_choice === "none") return reply(res, { error: { message: "tool_choice none is not supported" } }, 400);
+			if (req.body.tools) {
+				const n = llm.requests.length;
+				return reply(res, { choices: [{ finish_reason: "tool_calls", message: { content: null, tool_calls: [{ id: `loop_${n}`, type: "function", function: { name: "tavily_search", arguments: JSON.stringify({ query: `循环${n}` }) } }] } }] });
+			}
+			return reply(res, { choices: [{ finish_reason: "stop", message: { content: "跳过多余 tool_calls 后成功收口。" } }] });
+		});
+		t.after(() => llm.close());
+		surge.reset();
+		surge.route = url => (url === TAVILY_ENDPOINT ? `${tavily.url}/search` : url);
+
+		const cfg = resolveConfig({ Provider: "relay", RelayURL: `${llm.url}/v1`, RelayModel: "m", TavilySearch: "1", TavilyKey: "tvly-k" });
+		const outcome = await converse(cfg, [user("查最新动态")], Date.now());
+		assert.equal(outcome.ok, true);
+		assert.equal(outcome.text, "跳过多余 tool_calls 后成功收口。");
+		assert.equal("tools" in llm.requests.at(-1).body, false);
+	}
+});
+
+test("converse：Tavily 一轮拿到结果但二轮模型返回空文本（含 length 耗尽思考），自动重试 1 次放开 max_tokens；若重试仍空则回退展示 Tavily 摘要/要点与来源卡片", async t => {
+	// 场景 A：二轮因思考耗尽用户设定的 MaxTokens 返回 finish_reason:length + content:null → 自动无工具重试并取消 max_tokens 后成功
+	{
+		const tavily = await startUpstream((_, res) => reply(res, { answer: "实时汇率 7.18。", results: [{ title: "汇率网", url: "https://fx.example.com/1", content: "美元兑人民币 7.18" }] }));
+		const llm = await startUpstream((_, res) => {
+			const n = llm.requests.length;
+			if (n === 1) return reply(res, { choices: [{ message: { content: null, tool_calls: [{ id: "fx_1", type: "function", function: { name: "tavily_search", arguments: '{"query":"美元汇率"}' } }] } }] });
+			if (n === 2) return reply(res, { choices: [{ finish_reason: "length", message: { content: null, reasoning_content: "深度思考耗尽额度" } }], usage: { completion_tokens: 512, completion_tokens_details: { reasoning_tokens: 512 } } });
+			return reply(res, { choices: [{ finish_reason: "stop", message: { content: "当前美元兑人民币约 7.18。" } }] });
+		});
+		t.after(() => Promise.all([tavily.close(), llm.close()]));
+		surge.reset();
+		surge.route = url => (url === TAVILY_ENDPOINT ? `${tavily.url}/search` : url);
+
+		const cfg = resolveConfig({ Provider: "relay", RelayURL: `${llm.url}/v1`, RelayModel: "gemini-4-hydrogen", MaxTokens: "512", TavilySearch: "1", TavilyKey: "tvly-k" });
+		const outcome = await converse(cfg, [user("今天美元汇率多少")], Date.now());
+		assert.equal(outcome.ok, true);
+		assert.equal(outcome.text, "当前美元兑人民币约 7.18。");
+		assert.equal(llm.requests.length, 3);
+		assert.equal(llm.requests[1].body.max_tokens, 512);
+		assert.equal("max_tokens" in llm.requests[2].body, false, "因 length 触发空回包重试时自动放开 max_tokens");
+		assert.equal("tools" in llm.requests[2].body, false);
+	}
+
+	// 场景 B：二轮及收口重试全部返回空文本 → 回退展示 Tavily answer（有 answer 用 answer，无 answer 用前 3 条要点），保留 citations
+	for (const withAnswer of [true, false]) {
+		const tavily = await startUpstream((_, res) =>
+			reply(res, {
+				...(withAnswer && { answer: "2026 年 12 月东京今天晴，最高 12 度。" }),
+				results: [
+					{ title: "日本气象厅", url: "https://jma.example.com/tokyo", content: "东京今日晴朗，最高气温 12 摄氏度，微风。" },
+					{ title: "天气预报", url: "https://wx.example.com/tokyo", content: "早晚偏凉建议加衣。" },
+				],
+			}),
+		);
+		const llm = await startUpstream((_, res) => {
+			if (llm.requests.length === 1) return reply(res, { choices: [{ message: { content: null, tool_calls: [{ id: "wx_1", type: "function", function: { name: "tavily_search", arguments: '{"query":"东京天气"}' } }] } }] });
+			return reply(res, { choices: [{ finish_reason: "stop", message: { content: "" } }] });
+		});
+		t.after(() => Promise.all([tavily.close(), llm.close()]));
+		surge.reset();
+		surge.route = url => (url === TAVILY_ENDPOINT ? `${tavily.url}/search` : url);
+
+		const cfg = resolveConfig({ Provider: "relay", RelayURL: `${llm.url}/v1`, RelayModel: "gemini-4-hydrogen", TavilySearch: "1", TavilyKey: "tvly-k" });
+		const outcome = await converse(cfg, [user("东京今天天气")], Date.now());
+		assert.equal(outcome.ok, true, `withAnswer=${withAnswer} 应优雅回退而不报空错`);
+		assert.equal(llm.requests.length, 3, "首轮 + 二轮空回包 + 重试 1 次");
+		if (withAnswer) assert.match(outcome.text, /东京今天晴，最高 12 度/);
+		else assert.match(outcome.text, /1\. 日本气象厅：东京今日晴朗/);
+		assert.equal(outcome.annotations.length, 2, "回退时仍保留完整来源引用");
+	}
+});
+
+test("converse：工具回传被上游 400 拒绝，或首轮带 tools 返回空文本（如 MALFORMED_FUNCTION_CALL），均自动走无工具重试恢复", async t => {
+	const tavily = await startUpstream((_, res) => reply(res, { answer: "金价 2700 美元。", results: [{ title: "金价", url: "https://gold.example.com", content: "2700 美元/盎司" }] }));
+	t.after(() => tavily.close());
+
+	// 场景 A：二轮回传 tool_calls / role:tool 被上游 400 拒绝 → 改用无工具摘要收口重试成功
+	{
+		const llm = await startUpstream((req, res) => {
+			if (llm.requests.length === 1) return reply(res, { choices: [{ message: { content: null, tool_calls: [{ id: "g_1", type: "function", function: { name: "tavily_search", arguments: '{"query":"金价"}' } }] } }] });
+			if (req.body.messages.some(m => m.role === "tool")) return reply(res, { error: { message: "Expected string or list of content parts, got: null" } }, 400);
+			return reply(res, { choices: [{ message: { content: "当前国际金价约 2700 美元/盎司。" } }] });
+		});
+		t.after(() => llm.close());
+		surge.reset();
+		surge.route = url => (url === TAVILY_ENDPOINT ? `${tavily.url}/search` : url);
+
+		const cfg = resolveConfig({ Provider: "relay", RelayURL: `${llm.url}/v1`, RelayModel: "gemini-4-hydrogen", TavilySearch: "1", TavilyKey: "tvly-k" });
+		const outcome = await converse(cfg, [user("今天金价多少")], Date.now());
+		assert.equal(outcome.ok, true);
+		assert.equal(outcome.text, "当前国际金价约 2700 美元/盎司。");
+		assert.equal(outcome.annotations[0].url_citation.url, "https://gold.example.com");
+	}
+
+	// 场景 B：首轮带 tools 时模型返回空 content + 无 tool_calls（如 Gemini MALFORMED_FUNCTION_CALL）→ 去掉 tools 重试一次成功
+	{
+		const llm = await startUpstream((req, res) => {
+			if (req.body.tools) return reply(res, { choices: [{ finish_reason: "stop", message: { content: null } }] });
+			return reply(res, { choices: [{ finish_reason: "stop", message: { content: "去掉工具后正常回答。" } }] });
+		});
+		t.after(() => llm.close());
+		surge.reset();
+
+		const cfg = resolveConfig({ Provider: "relay", RelayURL: `${llm.url}/v1`, RelayModel: "gemini-4-hydrogen", TavilySearch: "1", TavilyKey: "tvly-k" });
+		const outcome = await converse(cfg, [user("讲个冷笑话")], Date.now());
+		assert.equal(outcome.ok, true);
+		assert.equal(outcome.text, "去掉工具后正常回答。");
+		assert.equal(llm.requests.length, 2);
+		assert.equal("tools" in llm.requests[1].body, false);
+	}
+});
+
+test("Tavily 常量：单条正文与总长上限保持信息密度与多轮稳定性平衡", () => {
+	assert.equal(TAVILY_MAX_SNIPPET, 1000);
+	assert.equal(TAVILY_MAX_TOTAL, 8000);
 });

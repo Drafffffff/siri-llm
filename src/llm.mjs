@@ -407,9 +407,113 @@ function toolArguments(raw) {
 }
 
 /**
+ * 把诊断元数据以不可枚举属性挂到解析结果上，既方便调用方读取 `reply.meta` 打日志，又不影响普通字段序列化与相等断言。
+ * @param {object} reply 解析结果
+ * @param {object|undefined} meta 诊断元数据（不含密钥与正文）
+ * @returns {object} 原 reply 对象
+ */
+function attachMeta(reply, meta) {
+	if (meta) Object.defineProperty(reply, "meta", { value: meta, enumerable: false, configurable: true });
+	return reply;
+}
+
+/**
+ * 描述 content / output 字段的形态，用于空回包诊断日志（绝不包含正文或密钥）。
+ * @param {unknown} value 字段值
+ * @returns {string} 形态标签
+ */
+function contentShape(value) {
+	if (value === undefined) return "undefined";
+	if (value === null) return "null";
+	if (typeof value === "string") return value.length === 0 ? "empty_string" : "string";
+	if (Array.isArray(value)) return value.length === 0 ? "empty_array" : `array(${value.length})`;
+	return typeof value;
+}
+
+/**
+ * 从响应 JSON 提取纯数字的 token 用量摘要（兼容 OpenAI / Gemini / Anthropic / Responses）。
+ * @param {object} json 解析后的响应
+ * @returns {object|undefined} 用量摘要；无可用数字时返回 undefined
+ */
+function extractUsage(json) {
+	const u = json?.usage ?? json?.response?.usage;
+	if (!u || typeof u !== "object") return undefined;
+	const num = v => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+	const promptTokens = num(u.prompt_tokens ?? u.input_tokens);
+	const completionTokens = num(u.completion_tokens ?? u.output_tokens);
+	const reasoningTokens = num(u.completion_tokens_details?.reasoning_tokens ?? u.output_tokens_details?.reasoning_tokens ?? u.thoughts_token_count);
+	const totalTokens = num(u.total_tokens);
+	const out = {
+		...(promptTokens !== undefined && { promptTokens }),
+		...(completionTokens !== undefined && { completionTokens }),
+		...(reasoningTokens !== undefined && { reasoningTokens }),
+		...(totalTokens !== undefined && { totalTokens }),
+	};
+	return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * 从 OpenAI / Gemini 兼容格式的 content（字符串或分段数组）提取可见正文与拒答文本，自动跳过思考分段。
+ * @param {unknown} content message.content 或 delta.content
+ * @returns {{text:string,refusal:string,hasThought:boolean}} 提取结果
+ */
+function textFromOpenAIContent(content) {
+	if (typeof content === "string") return { text: content, refusal: "", hasThought: false };
+	if (!Array.isArray(content)) return { text: "", refusal: "", hasThought: false };
+	const texts = [];
+	const refusals = [];
+	let hasThought = false;
+	for (const part of content) {
+		if (typeof part === "string") {
+			texts.push(part);
+			continue;
+		}
+		if (!part || typeof part !== "object") continue;
+		const type = typeof part.type === "string" ? part.type.toLowerCase() : "";
+		if (part.thought === true || type === "thinking" || type === "thought" || type === "reasoning") {
+			hasThought = true;
+			continue;
+		}
+		if (type === "refusal") {
+			if (typeof part.refusal === "string") refusals.push(part.refusal);
+			else if (typeof part.text === "string") refusals.push(part.text);
+			continue;
+		}
+		if (typeof part.text === "string") texts.push(part.text);
+		else if (typeof part.text?.value === "string") texts.push(part.text.value);
+		else if ((type === "text" || type === "output_text") && typeof part.content === "string") texts.push(part.content);
+	}
+	return { text: texts.join(""), refusal: refusals.join(""), hasThought };
+}
+
+/**
+ * 把 reply.meta 格式化成一行紧凑、无密钥的诊断摘要，供空回包日志排查。
+ * @param {{meta?:object}|undefined} reply parseResponse 的结果
+ * @returns {string} 诊断摘要（无 meta 时返回空串）
+ */
+export function describeReplyMeta(reply) {
+	const meta = reply?.meta;
+	if (!meta) return "";
+	const parts = [];
+	if (meta.finishReason) parts.push(`finish_reason=${meta.finishReason}`);
+	if (meta.nativeFinishReason) parts.push(`native_finish_reason=${meta.nativeFinishReason}`);
+	if (meta.contentType) parts.push(`content=${meta.contentType}`);
+	if (typeof meta.choicesCount === "number") parts.push(`choices=${meta.choicesCount}`);
+	if (typeof meta.toolCallsCount === "number") parts.push(`tool_calls=${meta.toolCallsCount}`);
+	if (meta.hasReasoning) parts.push("reasoning=yes");
+	if (meta.strippedThinkingOnly) parts.push("thinking_only=yes");
+	if (meta.usage) {
+		if (meta.usage.promptTokens !== undefined) parts.push(`prompt_tokens=${meta.usage.promptTokens}`);
+		if (meta.usage.completionTokens !== undefined) parts.push(`completion_tokens=${meta.usage.completionTokens}`);
+		if (meta.usage.reasoningTokens !== undefined) parts.push(`reasoning_tokens=${meta.usage.reasoningTokens}`);
+	}
+	return parts.join(", ");
+}
+
+/**
  * 从 OpenAI Responses 的返回里取出回答、工具调用与多轮回传所需的 reasoning 条目。
  * output 是一串条目：message（里面的 output_text 是回答）、function_call（工具调用）、reasoning（含 tool_calls 时保留用于多轮回传）。
- * @param {{output:object[],output_text?:string}} json 解析后的响应
+ * @param {{output:object[],output_text?:string,status?:string,incomplete_details?:{reason?:string},usage?:object}} json 解析后的响应
  * @returns {{text:string,toolCalls:{id:string,name:string,arguments:object,rawArguments?:string}[],reasoningItems?:object[]}} 回答文本、工具调用与推理条目
  */
 function extractResponses(json) {
@@ -425,7 +529,7 @@ function extractResponses(json) {
 		.map(part => part.refusal ?? "")
 		.join("");
 	const toolCalls = json.output
-		.filter(item => item.type === "function_call")
+		.filter(item => item.type === "function_call" && typeof item.name === "string" && item.name.trim())
 		.map((item, index) => ({
 			id: callId(item.call_id ?? item.id, index),
 			name: item.name,
@@ -433,11 +537,29 @@ function extractResponses(json) {
 			...(typeof item.arguments === "string" && { rawArguments: item.arguments }),
 		}));
 	const reasoningItems = toolCalls.length > 0 ? json.output.filter(item => item?.type === "reasoning") : [];
-	return {
-		text: text || refusal || (typeof json.output_text === "string" ? json.output_text : ""),
-		toolCalls,
-		...(reasoningItems.length > 0 && { reasoningItems }),
-	};
+	const usage = extractUsage(json);
+	const finishReason =
+		typeof json.incomplete_details?.reason === "string" && json.incomplete_details.reason
+			? json.incomplete_details.reason
+			: typeof json.status === "string" && json.status
+				? json.status
+				: null;
+	return attachMeta(
+		{
+			text: text || refusal || (typeof json.output_text === "string" ? json.output_text : ""),
+			toolCalls,
+			...(reasoningItems.length > 0 && { reasoningItems }),
+		},
+		{
+			format: "responses",
+			finishReason,
+			contentType: contentShape(json.output),
+			toolCallsCount: toolCalls.length,
+			hasReasoning: json.output.some(item => item?.type === "reasoning"),
+			hasRefusal: Boolean(refusal),
+			...(usage && { usage }),
+		},
+	);
 }
 
 /** 最多保留多少条网址引用，免得一个响应事件太大 */
@@ -526,40 +648,84 @@ function extractAnswer(json) {
 	if (json.type === "content_block_delta") return { text: json.delta?.type === "text_delta" ? json.delta.text : "", toolCalls: [] };
 	if (Array.isArray(json.content)) {
 		const toolCalls = json.content
-			.filter(block => block.type === "tool_use")
+			.filter(block => block?.type === "tool_use" && typeof block.name === "string" && block.name.trim())
 			.map((block, index) => ({ id: callId(block.id, index), name: block.name, arguments: toolArguments(block.input) }));
 		const thinkingBlocks = toolCalls.length > 0 ? json.content.filter(block => block?.type === "thinking" || block?.type === "redacted_thinking") : [];
-		return {
-			text: json.content
-				.filter(block => block.type === "text")
-				.map(block => block.text)
-				.join(""),
-			toolCalls,
-			...(thinkingBlocks.length > 0 && { thinkingBlocks }),
-		};
+		const usage = extractUsage(json);
+		return attachMeta(
+			{
+				text: json.content
+					.filter(block => block?.type === "text")
+					.map(block => block.text ?? "")
+					.join(""),
+				toolCalls,
+				...(thinkingBlocks.length > 0 && { thinkingBlocks }),
+			},
+			{
+				format: "anthropic",
+				finishReason: typeof json.stop_reason === "string" && json.stop_reason ? json.stop_reason : null,
+				contentType: contentShape(json.content),
+				toolCallsCount: toolCalls.length,
+				hasReasoning: json.content.some(block => block?.type === "thinking" || block?.type === "redacted_thinking"),
+				hasRefusal: false,
+				...(usage && { usage }),
+			},
+		);
 	}
-	// OpenAI：message.content 可能是字符串或分段数组；流式分片是 delta.content
+	// OpenAI / Gemini：message.content 可能是字符串、分段数组或 null；流式分片是 delta.content；content 为空时退回 refusal
 	const choice = json.choices?.[0];
 	const message = choice?.message;
-	const content = message?.content ?? choice?.delta?.content ?? message?.refusal;
-	const toolCalls = (message?.tool_calls ?? []).map((call, index) => {
-		const rawArgs = call.function?.arguments;
-		return {
-			id: callId(call.id, index),
-			name: call.function?.name,
-			arguments: toolArguments(rawArgs),
-			...(typeof rawArgs === "string" && { rawArguments: rawArgs }),
-			...(call.extra_content !== undefined && call.extra_content !== null && { extraContent: call.extra_content }),
-			...(call.thought_signature !== undefined && call.thought_signature !== null && { thoughtSignature: call.thought_signature }),
-		};
-	});
-	return {
-		text: Array.isArray(content) ? content.map(part => part.text ?? "").join("") : typeof content === "string" ? content : "",
-		toolCalls,
-		...(toolCalls.length > 0 && typeof message?.reasoning_content === "string" && { reasoningContent: message.reasoning_content }),
-		...(toolCalls.length > 0 && message?.extra_content !== undefined && message?.extra_content !== null && { extraContent: message.extra_content }),
-		...(toolCalls.length > 0 && message?.thought_signature !== undefined && message?.thought_signature !== null && { thoughtSignature: message.thought_signature }),
-	};
+	const delta = choice?.delta;
+	const fromMsg = textFromOpenAIContent(message?.content);
+	const fromDelta = !fromMsg.text ? textFromOpenAIContent(delta?.content) : { text: "", refusal: "", hasThought: false };
+	const refusal =
+		fromMsg.refusal ||
+		fromDelta.refusal ||
+		(typeof message?.refusal === "string" ? message.refusal : "") ||
+		(typeof delta?.refusal === "string" ? delta.refusal : "");
+	const visibleText = fromMsg.text.trim() ? fromMsg.text : fromDelta.text.trim() ? fromDelta.text : "";
+	const text = visibleText || refusal || fromMsg.text || fromDelta.text;
+	const toolCalls = (message?.tool_calls ?? [])
+		.filter(call => typeof call?.function?.name === "string" && call.function.name.trim())
+		.map((call, index) => {
+			const rawArgs = call.function?.arguments;
+			return {
+				id: callId(call.id, index),
+				name: call.function.name,
+				arguments: toolArguments(rawArgs),
+				...(typeof rawArgs === "string" && { rawArguments: rawArgs }),
+				...(call.extra_content !== undefined && call.extra_content !== null && { extraContent: call.extra_content }),
+				...(call.thought_signature !== undefined && call.thought_signature !== null && { thoughtSignature: call.thought_signature }),
+			};
+		});
+	const usage = extractUsage(json);
+	const hasReasoning = Boolean(
+		(typeof message?.reasoning_content === "string" && message.reasoning_content.trim()) ||
+			(typeof message?.reasoning === "string" && message.reasoning.trim()) ||
+			(typeof delta?.reasoning_content === "string" && delta.reasoning_content.trim()) ||
+			fromMsg.hasThought ||
+			fromDelta.hasThought,
+	);
+	return attachMeta(
+		{
+			text,
+			toolCalls,
+			...(toolCalls.length > 0 && typeof message?.reasoning_content === "string" && { reasoningContent: message.reasoning_content }),
+			...(toolCalls.length > 0 && message?.extra_content !== undefined && message?.extra_content !== null && { extraContent: message.extra_content }),
+			...(toolCalls.length > 0 && message?.thought_signature !== undefined && message?.thought_signature !== null && { thoughtSignature: message.thought_signature }),
+		},
+		{
+			format: "openai",
+			finishReason: typeof choice?.finish_reason === "string" && choice.finish_reason ? choice.finish_reason : null,
+			...(typeof choice?.native_finish_reason === "string" && choice.native_finish_reason && choice.native_finish_reason !== choice.finish_reason && { nativeFinishReason: choice.native_finish_reason }),
+			choicesCount: Array.isArray(json.choices) ? json.choices.length : 0,
+			contentType: contentShape(message ? message.content : delta?.content),
+			toolCallsCount: toolCalls.length,
+			hasReasoning,
+			hasRefusal: Boolean(refusal),
+			...(usage && { usage }),
+		},
+	);
 }
 
 /**
@@ -570,7 +736,7 @@ function extractAnswer(json) {
 function extractReply(json) {
 	const reply = extractAnswer(json);
 	const annotations = extractAnnotations(json);
-	return annotations.length > 0 ? { ...reply, annotations } : reply;
+	return annotations.length > 0 ? attachMeta({ ...reply, annotations }, reply.meta) : reply;
 }
 
 /**
@@ -584,7 +750,9 @@ function extractReply(json) {
 export function parseResponse(status, body, contentType) {
 	if (status < 200 || status >= 300) throw new UpstreamError(`上游返回 ${status}：${errorMessage(body)}`, status);
 	const reply = parseReplyBody(body, status, contentType);
-	return { ...reply, text: stripThinking(reply.text) };
+	const stripped = stripThinking(reply.text);
+	const meta = reply.meta ? { ...reply.meta, ...(reply.text.trim() && !stripped.trim() && { strippedThinkingOnly: true }) } : undefined;
+	return attachMeta({ ...reply, text: stripped }, meta);
 }
 
 /**
@@ -598,6 +766,9 @@ function parseReplyBody(body, status, contentType) {
 	if (/^\s*(data|event):/.test(body)) {
 		const annotations = [];
 		const seen = new Set();
+		let finishReason = null;
+		let usage;
+		let hasReasoning = false;
 		const text = body
 			.split(/\r?\n\r?\n/)
 			.flatMap(block => block.split(/\r?\n/).filter(line => line.startsWith("data:")))
@@ -606,10 +777,21 @@ function parseReplyBody(body, status, contentType) {
 			.map(data => {
 				const chunk = JSON.parse(data);
 				extractAnnotations(chunk, annotations, seen);
-				return extractAnswer(chunk).text;
+				const part = extractAnswer(chunk);
+				if (part.meta?.finishReason) finishReason = part.meta.finishReason;
+				else if (typeof chunk.delta?.stop_reason === "string" && chunk.delta.stop_reason) finishReason = chunk.delta.stop_reason;
+				else if (typeof chunk.response?.incomplete_details?.reason === "string" && chunk.response.incomplete_details.reason) finishReason = chunk.response.incomplete_details.reason;
+				else if (typeof chunk.response?.status === "string" && chunk.response.status) finishReason = chunk.response.status;
+				const chunkUsage = part.meta?.usage ?? extractUsage(chunk);
+				if (chunkUsage) usage = chunkUsage;
+				if (part.meta?.hasReasoning || chunk.delta?.type === "thinking_delta") hasReasoning = true;
+				return part.text;
 			})
 			.join("");
-		return { text, toolCalls: [], ...(annotations.length > 0 && { annotations }) };
+		return attachMeta(
+			{ text, toolCalls: [], ...(annotations.length > 0 && { annotations }) },
+			{ format: "sse", finishReason, toolCallsCount: 0, hasReasoning, ...(usage && { usage }) },
+		);
 	}
 	let json;
 	try {

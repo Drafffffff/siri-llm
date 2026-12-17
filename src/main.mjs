@@ -4,7 +4,7 @@ import { resolveConfig } from "./config.mjs";
 import { FEATURE_NAMES, identifyFeature, isEnabled } from "./features.mjs";
 import { headerOf } from "./headers.mjs";
 import { IMAGE_TOOL, canEditImages, generateImage, publishImage, sourceImages } from "./image.mjs";
-import { callModel, imageRejected, mergeAnnotations, toolsRejected } from "./llm.mjs";
+import { UpstreamError, callModel, describeReplyMeta, imageRejected, mergeAnnotations, toolsRejected } from "./llm.mjs";
 import { complete, log, setLogLevel } from "./log.mjs";
 import { notify } from "./notify.mjs";
 import { APP, FIX_HINT, PARAMS } from "./platform.mjs";
@@ -24,6 +24,65 @@ const MIN_SECONDS = 5;
 const MIN_TOOL_SECONDS = 8;
 /** 单次对话最多允许的工具调用轮次 */
 export const MAX_TOOL_ROUNDS = 2;
+/** 无工具收口重试时，汇总进纯文本提示的工具资料最大字符数 */
+const SYNTHESIS_MAX_CHARS = 8000;
+
+const isLengthFinish = reason => /^(?:length|max_tokens|max_output_tokens)$/i.test(String(reason ?? ""));
+
+/**
+ * 在日志里记录模型返回空文本时的诊断元数据（不含密钥或正文），方便排查 finish_reason / reasoning 耗尽 / tool_choice 等问题。
+ * @param {string} label 日志前缀说明
+ * @param {object|undefined} reply parseResponse 的结果
+ */
+function logEmptyReply(label, reply) {
+	const diag = describeReplyMeta(reply);
+	log.warn(`${label}${diag ? `（${diag}）` : ""}`);
+}
+
+/**
+ * 把已经拿到的工具查询资料压进原始对话消息里，构造一份不带 tools、tool_choice、tool_calls 与 role:"tool" 历史的纯消息列表，
+ * 用于多轮收口失败、Gemini/中转对 tool_choice:"none" 或 tool_result 返回空回包时的兜底重试。
+ * 若最后一条本就是 user 消息则并入其文本片段，确保 Anthropic 等协议依然满足 user/assistant 交替要求。
+ * @param {object[]} input 进入工具循环前的原始消息
+ * @param {{name:string,query:string,content:string,fallback:string}[]} evidence 已执行的非出错工具资料
+ * @returns {object[]} 可直接交给普通 callModel 的纯消息数组
+ */
+function buildSynthesisMessages(input, evidence) {
+	let note;
+	if (evidence.length > 0) {
+		const perEntry = Math.max(1200, Math.floor(SYNTHESIS_MAX_CHARS / evidence.length));
+		const blocks = evidence.map((item, idx) => {
+			const heading = item.query ? `[搜索 ${idx + 1}：${item.query}]` : `[工具结果 ${idx + 1}：${item.name}]`;
+			const body = item.content.length > perEntry ? `${item.content.slice(0, perEntry - 1)}…` : item.content;
+			return `${heading}\n${body}`;
+		});
+		note = `以下是已获取的工具查询资料。工具调用已全部结束，请直接根据这些资料用简洁自然的语言给出最终回答，不要再调用任何工具：\n\n${blocks.join("\n\n")}`;
+	} else {
+		note = "工具调用已结束且未返回可用资料，请直接根据你已有的知识简洁回答上述问题，不要再调用任何工具。";
+	}
+	const next = input.map(message => ({ ...message, parts: [...message.parts] }));
+	const last = next.at(-1);
+	if (last?.role === "user") last.parts.push({ type: "text", text: note });
+	else next.push({ role: "user", parts: [{ type: "text", text: note }] });
+	return next;
+}
+
+/**
+ * 当模型在多轮搜索后依然返回空文本（含重试后仍为空或剩余时间不足）时，从已拿到的 Tavily / 工具资料中提炼可读要点作为兜底回答。
+ * @param {{fallback:string}[]} evidence 已执行的非出错工具资料
+ * @returns {string} 兜底文本；没有可用要点时返回空字符串
+ */
+function buildToolFallback(evidence) {
+	const seen = new Set();
+	const parts = [];
+	for (const item of evidence) {
+		const text = String(item.fallback ?? "").trim();
+		if (!text || seen.has(text)) continue;
+		seen.add(text);
+		parts.push(text);
+	}
+	return parts.length > 0 ? `以下是搜索到的参考要点：\n${parts.join("\n\n")}` : "";
+}
 
 const reasonOf = error => error?.message ?? String(error);
 /** 把几行字拼成一段，空的行去掉 */
@@ -139,7 +198,9 @@ async function compose(cfg, messages, started) {
 	try {
 		const reply = await callModel(cfg, input, { system: composeSystem(cfg.composePrompt), timeout: secondsLeft(started, cfg.timeout) });
 		const { body, refinements } = splitCompose(reply.text);
-		return body ? { ok: true, kind: "text", text: body, refinements } : { ...failure(cfg, "模型没有返回内容。"), refinements: BLANK_REFINEMENTS };
+		if (body) return { ok: true, kind: "text", text: body, refinements };
+		logEmptyReply("创作模型返回空文本", reply);
+		return { ...failure(cfg, "模型没有返回内容。"), refinements: BLANK_REFINEMENTS };
 	} catch (error) {
 		return { ...failure(cfg, reasonOf(error)), refinements: BLANK_REFINEMENTS };
 	}
@@ -157,7 +218,9 @@ async function see(cfg, messages, started) {
 	try {
 		const reply = await callModel(cfg, messages, { system: cfg.visionPrompt, timeout: secondsLeft(started, cfg.timeout) });
 		const text = reply.text.trim();
-		return text ? { ok: true, kind: "text", text, ...(reply.annotations && { annotations: reply.annotations }) } : failure(cfg, "模型没有返回内容。");
+		if (text) return { ok: true, kind: "text", text, ...(reply.annotations && { annotations: reply.annotations }) };
+		logEmptyReply("视觉模型返回空文本", reply);
+		return failure(cfg, "模型没有返回内容。");
 	} catch (error) {
 		return failure(cfg, reasonOf(error), imageHint(error));
 	}
@@ -168,6 +231,7 @@ async function see(cfg, messages, started) {
  * - 默认最多执行 MAX_TOOL_ROUNDS（2）轮工具调用；若剩余时间不足则收口让模型直接答复。
  * - 模型只调用画图工具时直接走 drawImage；若同轮同时调用了画图与其他工具，优先执行非画图工具并回传全部 tool_result，避免丢结果。
  * - 工具执行失败时把简洁错误作为 tool_result 回传给模型，让模型优雅降级回答。
+ * - 若收口或工具后回传时模型返回空文本（或仍返回 toolCalls / 拒绝 tool_result 历史），自动去掉 tools 与 tool 历史，改用纯消息摘要收口重试 1 次；若仍为空且已拿到搜索资料，回退展示搜索要点。
  * @param {object} cfg resolveConfig 的成功结果
  * @param {object[]} messages 内部消息
  * @param {number} started 开始时间（毫秒），用来算还剩多少时间
@@ -184,6 +248,8 @@ export async function converse(cfg, messages, started, { maxRounds = MAX_TOOL_RO
 
 	const conversation = [...input];
 	let annotations = [];
+	const toolEvidence = [];
+	let usedTools = false;
 	let reply;
 	try {
 		reply = await askModel(cfg, conversation, activeTools, left);
@@ -199,6 +265,7 @@ export async function converse(cfg, messages, started, { maxRounds = MAX_TOOL_RO
 		// 只调用了画图工具：保持原有直接画图逻辑
 		if (imageCall && otherCalls.length === 0) return drawImage(cfg, messages, imageCall, reply.text, left);
 
+		usedTools = true;
 		const canRunTools = round < maxRounds && left() >= MIN_TOOL_SECONDS;
 		const toolMessages = [];
 		if (canRunTools) {
@@ -217,6 +284,14 @@ export async function converse(cfg, messages, started, { maxRounds = MAX_TOOL_RO
 				} else {
 					const res = byCall.get(call);
 					annotations = mergeAnnotations(annotations, res.citations);
+					if (!res.isError && res.content.trim()) {
+						toolEvidence.push({
+							name: call.name,
+							query: typeof call.arguments?.query === "string" ? call.arguments.query.trim() : "",
+							content: res.content,
+							fallback: res.fallback ?? "",
+						});
+					}
 					toolMessages.push({
 						role: "tool",
 						callId: call.id,
@@ -230,6 +305,11 @@ export async function converse(cfg, messages, started, { maxRounds = MAX_TOOL_RO
 			if (left() < MIN_SECONDS) {
 				const partial = reply.text.trim();
 				if (partial) return { ok: true, kind: "text", text: partial, ...(annotations.length && { annotations }) };
+				const fallbackText = buildToolFallback(toolEvidence);
+				if (fallbackText) {
+					log.warn("剩余时间不足，无法继续请求模型，回退展示搜索要点");
+					return { ok: true, kind: "text", text: fallbackText, ...(annotations.length && { annotations }) };
+				}
 				return fail(`等待时间不够了，请在${PARAMS}里把 Timeout 调大一些。`);
 			}
 			log.info(round >= maxRounds ? `工具调用已达上限（${maxRounds} 轮），请模型直接收口回答` : `剩余时间不足（${left()} 秒），跳过工具执行直接收口回答`);
@@ -254,6 +334,11 @@ export async function converse(cfg, messages, started, { maxRounds = MAX_TOOL_RO
 		if (left() < MIN_SECONDS) {
 			const partial = reply.text.trim();
 			if (partial) return { ok: true, kind: "text", text: partial, ...(annotations.length && { annotations }) };
+			const fallbackText = buildToolFallback(toolEvidence);
+			if (fallbackText) {
+				log.warn("工具执行后剩余时间不足，回退展示搜索要点");
+				return { ok: true, kind: "text", text: fallbackText, ...(annotations.length && { annotations }) };
+			}
 			return fail(`等待时间不够了，请在${PARAMS}里把 Timeout 调大一些。`);
 		}
 
@@ -261,6 +346,17 @@ export async function converse(cfg, messages, started, { maxRounds = MAX_TOOL_RO
 		try {
 			reply = await askModel(cfg, conversation, activeTools, left, { toolChoice: wrapUp ? "none" : undefined, allowStrip: false });
 		} catch (error) {
+			const toolHistoryRejected = toolsRejected(error) || (error instanceof UpstreamError && [400, 422].includes(error.status));
+			if (toolHistoryRejected && left() >= MIN_SECONDS) {
+				log.warn(`工具回传被上游拒绝（${reasonOf(error)}），改用无工具摘要消息收口重试`);
+				reply = { text: "", toolCalls: [] };
+				break;
+			}
+			const fallbackText = buildToolFallback(toolEvidence);
+			if (fallbackText) {
+				log.warn(`工具后模型调用失败（${reasonOf(error)}），回退展示搜索要点`);
+				return { ok: true, kind: "text", text: fallbackText, ...(annotations.length && { annotations }) };
+			}
 			return failure(cfg, reasonOf(error), imageHint(error));
 		}
 		annotations = mergeAnnotations(annotations, reply.annotations);
@@ -272,8 +368,38 @@ export async function converse(cfg, messages, started, { maxRounds = MAX_TOOL_RO
 		}
 	}
 
-	const text = reply.text.trim();
-	return text ? { ok: true, kind: "text", text, ...(annotations.length && { annotations }) } : fail("模型没有返回内容。");
+	let text = reply.text.trim();
+	if (text) return { ok: true, kind: "text", text, ...(annotations.length && { annotations }) };
+
+	logEmptyReply("模型返回空文本", reply);
+
+	// 收口兜底重试：
+	// - 多轮工具后返回空文本（如 Gemini 对 tool_choice:none / 二轮 tool_result 空回包，或收口轮仍返回 toolCalls）→ 去掉 tools 与 tool 历史，改用纯消息摘要收口重试 1 次
+	// - 首轮带 tools 返回空文本（如 Gemini MALFORMED_FUNCTION_CALL），或思考耗尽用户设定的 MaxTokens → 去掉 tools / 放开 maxTokens 重试 1 次
+	const lengthTruncated = isLengthFinish(reply.meta?.finishReason);
+	const canRetryEmpty = left() >= MIN_SECONDS && (usedTools || Boolean(activeTools) || (lengthTruncated && Boolean(cfg.maxTokens)));
+	if (canRetryEmpty) {
+		const retryMessages = usedTools ? buildSynthesisMessages(input, toolEvidence) : input;
+		const retryOptions = { timeout: left(), ...(lengthTruncated && cfg.maxTokens && { maxTokens: 0 }) };
+		log.info(usedTools ? "工具轮次后模型返回空文本，改用无工具收口提示重试一次" : "模型返回空文本，去掉工具或长度限制重试一次");
+		try {
+			const retried = await callModel(cfg, retryMessages, retryOptions);
+			annotations = mergeAnnotations(annotations, retried.annotations);
+			text = retried.text.trim();
+			if (text) return { ok: true, kind: "text", text, ...(annotations.length && { annotations }) };
+			logEmptyReply("空文本收口重试仍返回空文本", retried);
+		} catch (error) {
+			log.warn(`空文本收口重试失败：${reasonOf(error)}`);
+		}
+	}
+
+	const fallbackText = buildToolFallback(toolEvidence);
+	if (fallbackText) {
+		log.warn("模型未返回文本，回退展示搜索要点");
+		return { ok: true, kind: "text", text: fallbackText, ...(annotations.length && { annotations }) };
+	}
+
+	return fail("模型没有返回内容。");
 }
 
 /**

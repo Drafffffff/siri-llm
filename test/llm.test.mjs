@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { surge } from "./surge-global.mjs";
 import { resolveConfig } from "../src/config.mjs";
 import { IMAGE_TOOL } from "../src/image.mjs";
-import { MAX_CITATIONS, UpstreamError, buildRequest, callModel, endpoint, extractAnnotations, failureText, fetchWithRetry, notJsonError, parseResponse, toolsRejected } from "../src/llm.mjs";
+import { MAX_CITATIONS, UpstreamError, buildRequest, callModel, describeReplyMeta, endpoint, extractAnnotations, failureText, fetchWithRetry, notJsonError, parseResponse, toolsRejected } from "../src/llm.mjs";
 import { describeNow } from "../src/now.mjs";
 import { DEEPSEEK_WEB_TOOLS } from "../src/providers.mjs";
 import { reply, startUpstream, stubHttp } from "./helpers.mjs";
@@ -650,4 +650,70 @@ test("思考模型多轮透传（Anthropic）：thinking（含 signature）与 r
 		role: "assistant",
 		content: [{ type: "tool_use", id: "toolu_2", name: "tavily_search", input: { query: "x" } }],
 	});
+});
+
+test("parseResponse / describeReplyMeta：正确解析数组 content、空串/空数组时的 refusal、跳过思考分段并产出无密钥诊断摘要", () => {
+	// 数组 content 含 thought 分段、对象 text.value 与纯字符串
+	const mixed = parseResponse(
+		200,
+		JSON.stringify({
+			choices: [
+				{
+					finish_reason: "stop",
+					message: {
+						content: [
+							{ type: "thought", text: "内部思考不展示" },
+							{ type: "text", text: "第一段" },
+							{ type: "text", text: { value: "第二段" } },
+							"第三段",
+						],
+					},
+				},
+			],
+		}),
+	);
+	assert.equal(mixed.text, "第一段第二段第三段");
+	assert.equal(mixed.meta.finishReason, "stop");
+	assert.equal(mixed.meta.hasReasoning, true);
+	assert.equal(Object.keys(mixed).includes("meta"), false, "meta 为不可枚举属性，不影响对象序列化");
+
+	// content 为空字符串 / 空数组 / 纯空白时，能正确回退到 refusal 或数组内 refusal 分段
+	assert.equal(parseResponse(200, JSON.stringify({ choices: [{ message: { content: "", refusal: "无法回答" } }] })).text, "无法回答");
+	assert.equal(parseResponse(200, JSON.stringify({ choices: [{ message: { content: [], refusal: "内容受限" } }] })).text, "内容受限");
+	assert.equal(parseResponse(200, JSON.stringify({ choices: [{ message: { content: "   ", refusal: "安全拒绝" } }] })).text, "安全拒绝");
+	assert.equal(parseResponse(200, JSON.stringify({ choices: [{ message: { content: [{ type: "refusal", refusal: "数组拒绝" }] } }] })).text, "数组拒绝");
+
+	// 畸形无 name 的 tool_calls 不会进入 toolCalls
+	const malformed = parseResponse(200, JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: null, tool_calls: [{ id: "bad_1", type: "function", function: {} }] } }] }));
+	assert.deepEqual(malformed.toolCalls, []);
+
+	// 思考耗尽导致空文本的诊断信息
+	const emptyLen = parseResponse(
+		200,
+		JSON.stringify({
+			choices: [{ finish_reason: "length", native_finish_reason: "MAX_TOKENS", message: { content: null, reasoning_content: "想了很久" } }],
+			usage: { prompt_tokens: 1200, completion_tokens: 1024, completion_tokens_details: { reasoning_tokens: 1024 } },
+		}),
+	);
+	assert.equal(emptyLen.text, "");
+	const diag = describeReplyMeta(emptyLen);
+	assert.match(diag, /finish_reason=length/);
+	assert.match(diag, /native_finish_reason=MAX_TOKENS/);
+	assert.match(diag, /content=null/);
+	assert.match(diag, /reasoning=yes/);
+	assert.match(diag, /completion_tokens=1024/);
+	assert.match(diag, /reasoning_tokens=1024/);
+
+	// 仅输出 <think>...</think> 被剥离为空时标记 thinking_only=yes
+	const thinkOnly = parseResponse(200, JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "<think>全在思考</think>" } }] }));
+	assert.equal(thinkOnly.text, "");
+	assert.match(describeReplyMeta(thinkOnly), /thinking_only=yes/);
+
+	// Anthropic / Responses / SSE 均产出 finish_reason 诊断
+	const ant = parseResponse(200, JSON.stringify({ type: "message", stop_reason: "max_tokens", content: [{ type: "thinking", thinking: "想" }], usage: { input_tokens: 10, output_tokens: 20 } }));
+	assert.match(describeReplyMeta(ant), /finish_reason=max_tokens.*reasoning=yes.*completion_tokens=20/);
+	const resp = parseResponse(200, JSON.stringify({ status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, output: [{ type: "reasoning" }] }));
+	assert.match(describeReplyMeta(resp), /finish_reason=max_output_tokens.*reasoning=yes/);
+	const sse = parseResponse(200, 'data: {"choices":[{"delta":{"content":""},"finish_reason":"content_filter"}]}\n\ndata: [DONE]\n\n');
+	assert.match(describeReplyMeta(sse), /finish_reason=content_filter/);
 });
