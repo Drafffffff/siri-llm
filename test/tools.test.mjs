@@ -8,7 +8,19 @@ import { MAX_CITATIONS, buildRequest, mergeAnnotations, parseResponse } from "..
 import { MAX_TOOL_ROUNDS, converse, run } from "../src/main.mjs";
 import { renderShadowrocket } from "../src/module.mjs";
 import { readSettings } from "../src/settings.mjs";
-import { TAVILY_ENDPOINT, TAVILY_MAX_SNIPPET, TAVILY_TIMEOUT, TAVILY_TOOL_NAME, createToolRegistry, resolveTools, searchTavily } from "../src/tools.mjs";
+import {
+	TAVILY_DEFAULT_RESULTS,
+	TAVILY_ENDPOINT,
+	TAVILY_MAX_RESULTS,
+	TAVILY_MAX_SNIPPET,
+	TAVILY_MAX_TOTAL,
+	TAVILY_TIMEOUT,
+	TAVILY_TOOL_NAME,
+	createTavilyTool,
+	createToolRegistry,
+	resolveTools,
+	searchTavily,
+} from "../src/tools.mjs";
 import { handleApi } from "../src/web-api.mjs";
 import { argString, fakePng, joinDeltas, parseFrames, reply, siriBody, startFakeProvider, startUpstream } from "./helpers.mjs";
 import { openPanel } from "./panel-harness.mjs";
@@ -46,8 +58,8 @@ test("parseResponse：四种协议提取 toolCalls 时保留 call id，缺省时
 		}),
 	);
 	assert.deepEqual(openai.toolCalls, [
-		{ id: "call_oa_1", name: "tavily_search", arguments: { query: "天气" } },
-		{ id: "call_2", name: "tavily_search", arguments: { query: "新闻" } },
+		{ id: "call_oa_1", name: "tavily_search", arguments: { query: "天气" }, rawArguments: '{"query":"天气"}' },
+		{ id: "call_2", name: "tavily_search", arguments: { query: "新闻" }, rawArguments: '{"query":"新闻"}' },
 	]);
 
 	// OpenAI Responses
@@ -62,9 +74,9 @@ test("parseResponse：四种协议提取 toolCalls 时保留 call id，缺省时
 		}),
 	);
 	assert.deepEqual(responses.toolCalls, [
-		{ id: "fc_call_1", name: "tavily_search", arguments: { query: "汇率" } },
-		{ id: "fc_item_2", name: "tavily_search", arguments: { query: "金价" } },
-		{ id: "call_3", name: "tavily_search", arguments: {} },
+		{ id: "fc_call_1", name: "tavily_search", arguments: { query: "汇率" }, rawArguments: '{"query":"汇率"}' },
+		{ id: "fc_item_2", name: "tavily_search", arguments: { query: "金价" }, rawArguments: '{"query":"金价"}' },
+		{ id: "call_3", name: "tavily_search", arguments: {}, rawArguments: "{}" },
 	]);
 
 	// Anthropic
@@ -183,14 +195,15 @@ test("mergeAnnotations：合并多来源引用、按网址去重、只收 http(s
 
 // ---------- 2. 工具层与 Tavily API ----------
 
-test("searchTavily：按官方文档发 Bearer 认证与 basic 参数，截断长正文并提取 answer 与 citations", async t => {
-	const longText = "字".repeat(TAVILY_MAX_SNIPPET + 200);
+test("searchTavily：按官方文档发 Bearer 认证与增强参数，完整保留 answer、展示发布时间与相关度、截断超长单条与总长并提取 citations", async t => {
+	const longAnswer = `综合摘要：${"答".repeat(TAVILY_MAX_SNIPPET + 200)}`;
+	const longText = "字".repeat(TAVILY_MAX_SNIPPET + 300);
 	const up = await startUpstream((_, res) =>
 		reply(res, {
-			answer: "今天北京晴转多云。",
+			answer: longAnswer,
 			results: [
-				{ title: "中国天气网", url: "https://weather.example.com/bj", content: longText },
-				{ title: "新闻", url: "https://news.example.com/1", content: "  一行\n\n两行  " },
+				{ title: "中国天气网", url: "https://weather.example.com/bj", published_date: "Wed, 16 Dec 2026 20:00:00 GMT", score: 0.964, content: longText },
+				{ title: "新闻", url: "https://news.example.com/1", score: 0.8, content: "  一行\n\n两行  " },
 			],
 		}),
 	);
@@ -202,21 +215,74 @@ test("searchTavily：按官方文档发 Bearer 认证与 basic 参数，截断�
 	const [req] = up.requests;
 	assert.equal(req.url, "/search");
 	assert.equal(req.headers.authorization, "Bearer tvly-test-key-123456");
-	assert.deepEqual(req.body, { query: "北京天气", topic: "news", search_depth: "basic", max_results: 5, include_answer: true });
+	assert.deepEqual(req.body, { query: "北京天气", topic: "news", search_depth: "basic", max_results: TAVILY_MAX_RESULTS, include_answer: "advanced" });
+	assert.equal("time_range" in req.body, false, "未传 time_range 时不带多余字段");
 	assert.equal(surge.calls[0].timeout, TAVILY_TIMEOUT, "单次搜索超时不超过 15 秒");
 	assert.equal(surge.calls[0].policy, "ProxyA");
 
-	assert.equal(out.answer, "今天北京晴转多云。");
+	assert.equal(out.answer, longAnswer, "顶部 answer 不受单条正文截断限制，完整保留");
 	assert.equal(out.count, 2);
 	assert.deepEqual(out.citations, [
 		{ title: "中国天气网", url: "https://weather.example.com/bj" },
 		{ title: "新闻", url: "https://news.example.com/1" },
 	]);
-	assert.ok(out.content.includes("摘要：今天北京晴转多云。"));
+	assert.ok(out.content.startsWith(`摘要：${longAnswer}`));
+	assert.ok(out.content.includes("时间：Wed, 16 Dec 2026 20:00:00 GMT"));
+	assert.ok(out.content.includes("相关度：0.96"));
+	assert.ok(out.content.includes("相关度：0.80"));
 	assert.ok(out.content.includes("一行 两行"));
 	const clippedLine = out.content.split("\n").find(line => line.startsWith("内容：字"));
 	assert.equal(clippedLine.slice(3).length, TAVILY_MAX_SNIPPET);
 	assert.ok(clippedLine.endsWith("…"));
+});
+
+test("searchTavily / createTavilyTool：支持 default max_results=7、advanced 深度、time_range、finance 与总长度上限截断边界", async t => {
+	const schema = createTavilyTool("tvly-k");
+	assert.match(schema.description, /advanced/);
+	assert.deepEqual(schema.parameters.properties.topic.enum, ["general", "news", "finance"]);
+	assert.deepEqual(schema.parameters.properties.search_depth.enum, ["basic", "advanced"]);
+	assert.deepEqual(schema.parameters.properties.time_range.enum, ["day", "week", "month", "year"]);
+	assert.equal(schema.parameters.properties.max_results.maximum, 10);
+	assert.equal(TAVILY_DEFAULT_RESULTS, 7);
+
+	const manyResults = Array.from({ length: 10 }, (_, i) => ({
+		title: `深度报告 ${i + 1}`,
+		url: `https://report.example.com/${i + 1}`,
+		published_date: `2026-12-${String(i + 10).padStart(2, "0")}`,
+		score: 0.99 - i * 0.02,
+		content: `第${i + 1}条${"详".repeat(TAVILY_MAX_SNIPPET + 100)}`,
+	}));
+	const up = await startUpstream((_, res) => reply(res, { answer: "宏观总结完整内容。", results: manyResults }));
+	t.after(() => up.close());
+	surge.reset();
+	surge.route = url => (url === TAVILY_ENDPOINT ? `${up.url}/search` : url);
+
+	// 默认参数与非法枚举回退
+	await searchTavily("tvly-k", { query: "默认参数", topic: "invalid", search_depth: "ultra", time_range: "century" });
+	assert.deepEqual(up.requests[0].body, {
+		query: "默认参数",
+		topic: "general",
+		search_depth: "basic",
+		max_results: 7,
+		include_answer: "advanced",
+	});
+
+	// 高级参数 + 10 条超长结果触发总长度上限 TAVILY_MAX_TOTAL
+	const deep = await searchTavily("tvly-k", { query: "英伟达财报", topic: "finance", search_depth: "advanced", time_range: "week", max_results: 10 });
+	assert.deepEqual(up.requests[1].body, {
+		query: "英伟达财报",
+		topic: "finance",
+		search_depth: "advanced",
+		time_range: "week",
+		max_results: 10,
+		include_answer: "advanced",
+	});
+	assert.equal(deep.count, 10);
+	assert.equal(deep.citations.length, 10, "即使正文触发总长上限，全部有效来源引用依然保留");
+	assert.ok(deep.content.length <= TAVILY_MAX_TOTAL, `总长度 ${deep.content.length} 不超过上限 ${TAVILY_MAX_TOTAL}`);
+	assert.ok(deep.content.startsWith("摘要：宏观总结完整内容。"));
+	assert.ok(deep.content.includes("[1] 深度报告 1"));
+	assert.ok(deep.content.endsWith("…"));
 });
 
 test("searchTavily：缺少关键词、HTTP 报错、非 JSON 时给出可读错误且不泄露密钥", async t => {
@@ -570,4 +636,151 @@ test("Shadowrocket 模块与 run() 完整闭环：无 $argument、从 $persisten
 	const added = frames.filter(f => f.event.endsWith("text.annotations[].added"));
 	assert.equal(added.length, 1);
 	assert.deepEqual(added[0].data[added[0].event].annotation.url_citation, { index: 0, title: "Shadowrocket Docs", url: "https://docs.example.com/sr" });
+});
+
+test("converse：多轮工具回传完整透传思考模型元数据（Gemini extra_content / thought_signature、DeepSeek reasoning_content、Anthropic thinking、Responses reasoning）", async t => {
+	const tavily = await startUpstream((req, res) => reply(res, { results: [{ title: "结果", url: "https://res.example.com/1", content: `查到 ${req.body.query}` }] }));
+	t.after(() => tavily.close());
+
+	const cases = [
+		{
+			name: "Gemini extra_content.google.thought_signature（多工具并发）",
+			format: "openai",
+			first: {
+				choices: [
+					{
+						message: {
+							role: "assistant",
+							content: null,
+							extra_content: { google: { thought_signature: "msg-sig" } },
+							tool_calls: [
+								{
+									id: "g_1",
+									type: "function",
+									function: { name: "tavily_search", arguments: '{ "query": "Gemini 4" }' },
+									extra_content: { google: { thought_signature: "sig-tool-1" } },
+								},
+								{
+									id: "g_2",
+									type: "function",
+									function: { name: "tavily_search", arguments: '{"query":"Tavily"}' },
+								},
+							],
+						},
+					},
+				],
+			},
+			second: { choices: [{ message: { content: "Gemini 二轮成功。" } }] },
+			verify(body) {
+				const asst = body.messages.find(m => m.role === "assistant");
+				assert.deepEqual(asst.extra_content, { google: { thought_signature: "msg-sig" } });
+				assert.deepEqual(asst.tool_calls[0].extra_content, { google: { thought_signature: "sig-tool-1" } });
+				assert.equal(asst.tool_calls[0].function.arguments, '{ "query": "Gemini 4" }');
+				assert.equal("extra_content" in asst.tool_calls[1], false);
+				assert.equal("reasoning_content" in asst, false);
+			},
+		},
+		{
+			name: "直接 thought_signature + DeepSeek reasoning_content",
+			format: "openai",
+			first: {
+				choices: [
+					{
+						message: {
+							role: "assistant",
+							content: null,
+							reasoning_content: "先检索最新动态",
+							tool_calls: [
+								{
+									id: "d_1",
+									type: "function",
+									thought_signature: "direct-sig-1",
+									function: { name: "tavily_search", arguments: '{"query":"DeepSeek"}' },
+								},
+							],
+						},
+					},
+				],
+			},
+			second: { choices: [{ message: { content: "DeepSeek 二轮成功。" } }] },
+			verify(body) {
+				const asst = body.messages.find(m => m.role === "assistant");
+				assert.equal(asst.reasoning_content, "先检索最新动态");
+				assert.equal(asst.tool_calls[0].thought_signature, "direct-sig-1");
+			},
+		},
+		{
+			name: "Anthropic thinking + signature + redacted_thinking",
+			format: "anthropic",
+			first: {
+				type: "message",
+				content: [
+					{ type: "thinking", thinking: "需要先搜索", signature: "ant-sig-1" },
+					{ type: "redacted_thinking", data: "ant-redacted" },
+					{ type: "tool_use", id: "a_1", name: "tavily_search", input: { query: "Claude" } },
+				],
+			},
+			second: { type: "message", content: [{ type: "text", text: "Anthropic 二轮成功。" }] },
+			verify(body) {
+				const asst = body.messages.find(m => m.role === "assistant");
+				assert.deepEqual(asst.content, [
+					{ type: "thinking", thinking: "需要先搜索", signature: "ant-sig-1" },
+					{ type: "redacted_thinking", data: "ant-redacted" },
+					{ type: "tool_use", id: "a_1", name: "tavily_search", input: { query: "Claude" } },
+				]);
+			},
+		},
+		{
+			name: "OpenAI Responses reasoning item（含 encrypted_content / summary / id）",
+			format: "responses",
+			first: {
+				output: [
+					{ type: "reasoning", id: "rs_42", summary: [{ type: "summary_text", text: "思考过程" }], encrypted_content: "enc_xyz" },
+					{ type: "function_call", call_id: "r_1", name: "tavily_search", arguments: '{ "query": "OpenAI" }' },
+				],
+			},
+			second: { output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Responses 二轮成功。" }] }] },
+			verify(body) {
+				assert.deepEqual(body.input.slice(1), [
+					{ type: "reasoning", id: "rs_42", summary: [{ type: "summary_text", text: "思考过程" }], encrypted_content: "enc_xyz" },
+					{ type: "function_call", call_id: "r_1", name: "tavily_search", arguments: '{ "query": "OpenAI" }' },
+					{ type: "function_call_output", call_id: "r_1", output: body.input.at(-1).output },
+				]);
+			},
+		},
+		{
+			name: "标准 OpenAI 无扩展字段不多加无关字段",
+			format: "openai",
+			first: {
+				choices: [
+					{
+						message: {
+							role: "assistant",
+							content: null,
+							tool_calls: [{ id: "plain_1", type: "function", function: { name: "tavily_search", arguments: '{"query":"plain"}' } }],
+						},
+					},
+				],
+			},
+			second: { choices: [{ message: { content: "标准模型二轮成功。" } }] },
+			verify(body) {
+				const asst = body.messages.find(m => m.role === "assistant");
+				assert.deepEqual(Object.keys(asst).sort(), ["content", "role", "tool_calls"]);
+				assert.deepEqual(Object.keys(asst.tool_calls[0]).sort(), ["function", "id", "type"]);
+			},
+		},
+	];
+
+	for (const tc of cases) {
+		const llm = await startUpstream((_, res) => reply(res, llm.requests.length === 1 ? tc.first : tc.second));
+		t.after(() => llm.close());
+		surge.reset();
+		surge.route = url => (url === TAVILY_ENDPOINT ? `${tavily.url}/search` : url);
+
+		const cfg = custom({ Format: tc.format, URL: `${llm.url}/v1` }, { TavilySearch: "1", TavilyKey: "tvly-k" });
+		const outcome = await converse(cfg, [user("测试思考模型工具闭环")], Date.now());
+		assert.equal(outcome.ok, true, tc.name);
+		assert.equal(llm.requests.length, 2, tc.name);
+		tc.verify(llm.requests[1].body);
+	}
 });

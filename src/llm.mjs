@@ -210,6 +210,7 @@ function anthropicMessages(messages) {
 		}
 		if (m.role === "assistant" && m.toolCalls?.length) {
 			const content = [
+				...(Array.isArray(m.thinkingBlocks) ? m.thinkingBlocks : []),
 				...(m.parts ?? []).map(anthropicBlock),
 				...m.toolCalls.map((call, index) => ({
 					type: "tool_use",
@@ -248,9 +249,15 @@ function responsesInput(messages) {
 			continue;
 		}
 		if (m.role === "assistant" && m.toolCalls?.length) {
+			if (Array.isArray(m.reasoningItems) && m.reasoningItems.length) items.push(...m.reasoningItems);
 			if (m.parts?.length) items.push({ role: "assistant", content: m.parts.map(part => responsesPart("assistant", part)) });
 			for (const [index, call] of m.toolCalls.entries()) {
-				items.push({ type: "function_call", call_id: callId(call.id, index), name: call.name, arguments: stringifyToolArgs(call.arguments) });
+				items.push({
+					type: "function_call",
+					call_id: callId(call.id, index),
+					name: call.name,
+					arguments: typeof call.rawArguments === "string" ? call.rawArguments : stringifyToolArgs(call.arguments),
+				});
 			}
 			continue;
 		}
@@ -269,15 +276,31 @@ function openAIMessage(m) {
 		return { role: "tool", tool_call_id: m.callId, content: toolOutputText(m.content) };
 	}
 	if (m.role === "assistant" && m.toolCalls?.length) {
-		return {
+		const message = {
 			role: "assistant",
 			content: m.parts?.length ? openAIContent(m.parts) : null,
-			tool_calls: m.toolCalls.map((call, index) => ({
-				id: callId(call.id, index),
-				type: "function",
-				function: { name: call.name, arguments: stringifyToolArgs(call.arguments) },
-			})),
+			tool_calls: m.toolCalls.map((call, index) => {
+				const extraContent = call.extraContent ?? call.extra_content;
+				const thoughtSignature = call.thoughtSignature ?? call.thought_signature;
+				return {
+					id: callId(call.id, index),
+					type: "function",
+					function: {
+						name: call.name,
+						arguments: typeof call.rawArguments === "string" ? call.rawArguments : stringifyToolArgs(call.arguments),
+					},
+					...(extraContent !== undefined && extraContent !== null && { extra_content: extraContent }),
+					...(thoughtSignature !== undefined && thoughtSignature !== null && { thought_signature: thoughtSignature }),
+				};
+			}),
 		};
+		const reasoningContent = m.reasoningContent ?? m.reasoning_content;
+		const extraContent = m.extraContent ?? m.extra_content;
+		const thoughtSignature = m.thoughtSignature ?? m.thought_signature;
+		if (reasoningContent !== undefined && reasoningContent !== null) message.reasoning_content = reasoningContent;
+		if (extraContent !== undefined && extraContent !== null) message.extra_content = extraContent;
+		if (thoughtSignature !== undefined && thoughtSignature !== null) message.thought_signature = thoughtSignature;
+		return message;
 	}
 	return { role: m.role, content: openAIContent(m.parts) };
 }
@@ -384,10 +407,10 @@ function toolArguments(raw) {
 }
 
 /**
- * 从 OpenAI Responses 的返回里取出回答和工具调用。output 是一串条目：
- * message（里面的 output_text 是回答）、function_call（工具调用）、reasoning（思考，不要）。
+ * 从 OpenAI Responses 的返回里取出回答、工具调用与多轮回传所需的 reasoning 条目。
+ * output 是一串条目：message（里面的 output_text 是回答）、function_call（工具调用）、reasoning（含 tool_calls 时保留用于多轮回传）。
  * @param {{output:object[],output_text?:string}} json 解析后的响应
- * @returns {{text:string,toolCalls:{id:string,name:string,arguments:object}[]}} 回答文本与工具调用
+ * @returns {{text:string,toolCalls:{id:string,name:string,arguments:object,rawArguments?:string}[],reasoningItems?:object[]}} 回答文本、工具调用与推理条目
  */
 function extractResponses(json) {
 	const parts = json.output
@@ -401,11 +424,19 @@ function extractResponses(json) {
 		.filter(part => part.type === "refusal")
 		.map(part => part.refusal ?? "")
 		.join("");
+	const toolCalls = json.output
+		.filter(item => item.type === "function_call")
+		.map((item, index) => ({
+			id: callId(item.call_id ?? item.id, index),
+			name: item.name,
+			arguments: toolArguments(item.arguments),
+			...(typeof item.arguments === "string" && { rawArguments: item.arguments }),
+		}));
+	const reasoningItems = toolCalls.length > 0 ? json.output.filter(item => item?.type === "reasoning") : [];
 	return {
 		text: text || refusal || (typeof json.output_text === "string" ? json.output_text : ""),
-		toolCalls: json.output
-			.filter(item => item.type === "function_call")
-			.map((item, index) => ({ id: callId(item.call_id ?? item.id, index), name: item.name, arguments: toolArguments(item.arguments) })),
+		toolCalls,
+		...(reasoningItems.length > 0 && { reasoningItems }),
 	};
 }
 
@@ -494,23 +525,40 @@ function extractAnswer(json) {
 	// Anthropic：content 是 block 数组；流式分片是 content_block_delta
 	if (json.type === "content_block_delta") return { text: json.delta?.type === "text_delta" ? json.delta.text : "", toolCalls: [] };
 	if (Array.isArray(json.content)) {
+		const toolCalls = json.content
+			.filter(block => block.type === "tool_use")
+			.map((block, index) => ({ id: callId(block.id, index), name: block.name, arguments: toolArguments(block.input) }));
+		const thinkingBlocks = toolCalls.length > 0 ? json.content.filter(block => block?.type === "thinking" || block?.type === "redacted_thinking") : [];
 		return {
 			text: json.content
 				.filter(block => block.type === "text")
 				.map(block => block.text)
 				.join(""),
-			toolCalls: json.content
-				.filter(block => block.type === "tool_use")
-				.map((block, index) => ({ id: callId(block.id, index), name: block.name, arguments: toolArguments(block.input) })),
+			toolCalls,
+			...(thinkingBlocks.length > 0 && { thinkingBlocks }),
 		};
 	}
 	// OpenAI：message.content 可能是字符串或分段数组；流式分片是 delta.content
 	const choice = json.choices?.[0];
 	const message = choice?.message;
 	const content = message?.content ?? choice?.delta?.content ?? message?.refusal;
+	const toolCalls = (message?.tool_calls ?? []).map((call, index) => {
+		const rawArgs = call.function?.arguments;
+		return {
+			id: callId(call.id, index),
+			name: call.function?.name,
+			arguments: toolArguments(rawArgs),
+			...(typeof rawArgs === "string" && { rawArguments: rawArgs }),
+			...(call.extra_content !== undefined && call.extra_content !== null && { extraContent: call.extra_content }),
+			...(call.thought_signature !== undefined && call.thought_signature !== null && { thoughtSignature: call.thought_signature }),
+		};
+	});
 	return {
 		text: Array.isArray(content) ? content.map(part => part.text ?? "").join("") : typeof content === "string" ? content : "",
-		toolCalls: (message?.tool_calls ?? []).map((call, index) => ({ id: callId(call.id, index), name: call.function?.name, arguments: toolArguments(call.function?.arguments) })),
+		toolCalls,
+		...(toolCalls.length > 0 && typeof message?.reasoning_content === "string" && { reasoningContent: message.reasoning_content }),
+		...(toolCalls.length > 0 && message?.extra_content !== undefined && message?.extra_content !== null && { extraContent: message.extra_content }),
+		...(toolCalls.length > 0 && message?.thought_signature !== undefined && message?.thought_signature !== null && { thoughtSignature: message.thought_signature }),
 	};
 }
 

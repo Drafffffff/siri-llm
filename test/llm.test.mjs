@@ -97,25 +97,37 @@ test("parseResponse：OpenAI 的各种返回形态", () => {
 	assert.equal(parseResponse(200, JSON.stringify({ choices: [] })).text, "");
 });
 
-test("parseResponse：OpenAI 的工具调用（参数是 JSON 字符串；参数坏了就当空对象）", () => {
+test("parseResponse：OpenAI 的工具调用（参数是 JSON 字符串，同时保留 rawArguments；参数坏了就当空对象）", () => {
+	const argsJson = JSON.stringify({ prompt: "a penguin", caption: "小企鹅" });
 	const call = args => ({ choices: [{ finish_reason: "tool_calls", message: { content: "我来画", tool_calls: [{ id: "c1", type: "function", function: { name: "generate_image", arguments: args } }] } }] });
-	const reply1 = parseResponse(200, JSON.stringify(call(JSON.stringify({ prompt: "a penguin", caption: "小企鹅" }))));
+	const reply1 = parseResponse(200, JSON.stringify(call(argsJson)));
 	assert.equal(reply1.text, "我来画");
-	assert.deepEqual(reply1.toolCalls, [{ id: "c1", name: "generate_image", arguments: { prompt: "a penguin", caption: "小企鹅" } }]);
-	assert.deepEqual(parseResponse(200, JSON.stringify(call("{坏的"))).toolCalls, [{ id: "c1", name: "generate_image", arguments: {} }]);
+	assert.deepEqual(reply1.toolCalls, [{ id: "c1", name: "generate_image", arguments: { prompt: "a penguin", caption: "小企鹅" }, rawArguments: argsJson }]);
+	assert.deepEqual(parseResponse(200, JSON.stringify(call("{坏的"))).toolCalls, [{ id: "c1", name: "generate_image", arguments: {}, rawArguments: "{坏的" }]);
 });
 
-test("parseResponse：Claude 只取 text block，忽略思考；tool_use 变成工具调用", () => {
+test("parseResponse：Claude 正文只取 text block；含 tool_use 时保留 thinking / redacted_thinking 块供多轮回传", () => {
 	const body = JSON.stringify({
 		type: "message",
 		content: [
-			{ type: "thinking", thinking: "嗯" },
+			{ type: "thinking", thinking: "嗯", signature: "sig-claude-1" },
+			{ type: "redacted_thinking", data: "redacted-blob" },
 			{ type: "text", text: "你好" },
 			{ type: "text", text: "！" },
 			{ type: "tool_use", id: "t1", name: "generate_image", input: { prompt: "a cat", caption: "猫" } },
 		],
 	});
-	assert.deepEqual(parseResponse(200, body), { text: "你好！", toolCalls: [{ id: "t1", name: "generate_image", arguments: { prompt: "a cat", caption: "猫" } }] });
+	assert.deepEqual(parseResponse(200, body), {
+		text: "你好！",
+		toolCalls: [{ id: "t1", name: "generate_image", arguments: { prompt: "a cat", caption: "猫" } }],
+		thinkingBlocks: [
+			{ type: "thinking", thinking: "嗯", signature: "sig-claude-1" },
+			{ type: "redacted_thinking", data: "redacted-blob" },
+		],
+	});
+	// 不含 tool_use 时不附带 thinkingBlocks
+	const textOnly = JSON.stringify({ type: "message", content: [{ type: "thinking", thinking: "想一想", signature: "sig-2" }, { type: "text", text: "答复" }] });
+	assert.deepEqual(parseResponse(200, textOnly), { text: "答复", toolCalls: [] });
 });
 
 test("parseResponse：错误会变成可读的中文信息，并带上状态码", () => {
@@ -458,4 +470,184 @@ test("extractAnnotations / parseResponse：各家格式的网址引用统一成 
 
 	assert.deepEqual(parseResponse(200, JSON.stringify({ choices: [{ message: { content: "没有引用" } }] })), { text: "没有引用", toolCalls: [] });
 	assert.throws(() => parseResponse(200, `\n${JSON.stringify({ error: { message: "midstream failed" } })}`), /上游报错：midstream failed/);
+});
+
+test("思考模型多轮透传（OpenAI 兼容）：Gemini extra_content.google.thought_signature、直接 thought_signature、DeepSeek reasoning_content 与 raw arguments 原样保留；无扩展字段不多加键", () => {
+	const cfg = resolveConfig({ Provider: "gemini", GeminiKey: "gem-k" });
+
+	// 1. Gemini 单工具与多工具调用（extra_content.google.thought_signature + message extra_content + 非规范空格 rawArguments）
+	const geminiResp = parseResponse(
+		200,
+		JSON.stringify({
+			choices: [
+				{
+					message: {
+						role: "assistant",
+						content: null,
+						extra_content: { google: { thought_signature: "msg-sig-0" } },
+						tool_calls: [
+							{
+								id: "gem_1",
+								type: "function",
+								function: { name: "tavily_search", arguments: '{ "b": 2, "a": 1 }' },
+								extra_content: { google: { thought_signature: "call-sig-1" } },
+							},
+							{
+								id: "gem_2",
+								type: "function",
+								function: { name: "tavily_search", arguments: '{"query":"second"}' },
+							},
+						],
+					},
+				},
+			],
+		}),
+	);
+	assert.deepEqual(geminiResp.extraContent, { google: { thought_signature: "msg-sig-0" } });
+	assert.deepEqual(geminiResp.toolCalls[0].extraContent, { google: { thought_signature: "call-sig-1" } });
+	assert.equal(geminiResp.toolCalls[0].rawArguments, '{ "b": 2, "a": 1 }');
+	assert.equal("extraContent" in geminiResp.toolCalls[1], false);
+
+	const geminiReq = JSON.parse(
+		buildRequest(cfg, "sys", [
+			text("查两个问题"),
+			{ role: "assistant", parts: [], toolCalls: geminiResp.toolCalls, extraContent: geminiResp.extraContent },
+			{ role: "tool", callId: "gem_1", content: "r1" },
+			{ role: "tool", callId: "gem_2", content: "r2" },
+		]).body,
+	);
+	const assistantMsg = geminiReq.messages[2];
+	assert.deepEqual(assistantMsg, {
+		role: "assistant",
+		content: null,
+		extra_content: { google: { thought_signature: "msg-sig-0" } },
+		tool_calls: [
+			{
+				id: "gem_1",
+				type: "function",
+				function: { name: "tavily_search", arguments: '{ "b": 2, "a": 1 }' },
+				extra_content: { google: { thought_signature: "call-sig-1" } },
+			},
+			{
+				id: "gem_2",
+				type: "function",
+				function: { name: "tavily_search", arguments: '{"query":"second"}' },
+			},
+		],
+	});
+	assert.equal("extra_content" in assistantMsg.tool_calls[1], false);
+	assert.equal("thought_signature" in assistantMsg.tool_calls[1], false);
+	assert.equal("reasoning_content" in assistantMsg, false);
+
+	// 2. 直接 thought_signature 字段 + DeepSeek reasoning_content
+	const directResp = parseResponse(
+		200,
+		JSON.stringify({
+			choices: [
+				{
+					message: {
+						role: "assistant",
+						content: "",
+						reasoning_content: "先思考再搜索",
+						thought_signature: "msg-direct-sig",
+						tool_calls: [
+							{
+								id: "ds_1",
+								type: "function",
+								thought_signature: "call-direct-sig",
+								function: { name: "tavily_search", arguments: '{"query":"ds"}' },
+							},
+						],
+					},
+				},
+			],
+		}),
+	);
+	assert.equal(directResp.reasoningContent, "先思考再搜索");
+	assert.equal(directResp.thoughtSignature, "msg-direct-sig");
+	assert.equal(directResp.toolCalls[0].thoughtSignature, "call-direct-sig");
+
+	const dsReq = JSON.parse(
+		buildRequest(resolveConfig({ Provider: "deepseek", DeepSeekKey: "sk-ds" }), "sys", [
+			text("查一下"),
+			{
+				role: "assistant",
+				parts: [],
+				toolCalls: directResp.toolCalls,
+				reasoningContent: directResp.reasoningContent,
+				thoughtSignature: directResp.thoughtSignature,
+			},
+			{ role: "tool", callId: "ds_1", content: "ok" },
+		]).body,
+	);
+	assert.deepEqual(dsReq.messages[2], {
+		role: "assistant",
+		content: null,
+		reasoning_content: "先思考再搜索",
+		thought_signature: "msg-direct-sig",
+		tool_calls: [
+			{
+				id: "ds_1",
+				type: "function",
+				thought_signature: "call-direct-sig",
+				function: { name: "tavily_search", arguments: '{"query":"ds"}' },
+			},
+		],
+	});
+
+	// 3. 标准 OpenAI 无扩展字段时不多加任何空字段
+	const plainReq = JSON.parse(
+		buildRequest(resolveConfig({ Provider: "openai", OpenAIKey: "sk-1" }), "sys", [
+			text("hi"),
+			{ role: "assistant", parts: [], toolCalls: [{ id: "std_1", name: "tavily_search", arguments: { query: "hi" } }] },
+			{ role: "tool", callId: "std_1", content: "ok" },
+		]).body,
+	);
+	assert.deepEqual(Object.keys(plainReq.messages[2]).sort(), ["content", "role", "tool_calls"]);
+	assert.deepEqual(Object.keys(plainReq.messages[2].tool_calls[0]).sort(), ["function", "id", "type"]);
+});
+
+test("思考模型多轮透传（Anthropic）：thinking（含 signature）与 redacted_thinking 放回 tool_use 之前；无思考块不多加字段", () => {
+	const claudeCfg = resolveConfig({ Provider: "claude", ClaudeKey: "sk-ant" });
+	const parsed = parseResponse(
+		200,
+		JSON.stringify({
+			type: "message",
+			content: [
+				{ type: "thinking", thinking: "分析问题", signature: "ErUBSig123" },
+				{ type: "redacted_thinking", data: "EmwKRedacted" },
+				{ type: "text", text: "我来查一下" },
+				{ type: "tool_use", id: "toolu_1", name: "tavily_search", input: { query: "claude" } },
+			],
+		}),
+	);
+	const req = JSON.parse(
+		buildRequest(claudeCfg, "sys", [
+			text("查一下"),
+			{ role: "assistant", parts: [{ type: "text", text: parsed.text }], toolCalls: parsed.toolCalls, thinkingBlocks: parsed.thinkingBlocks },
+			{ role: "tool", callId: "toolu_1", content: "结果" },
+		]).body,
+	);
+	assert.deepEqual(req.messages[1], {
+		role: "assistant",
+		content: [
+			{ type: "thinking", thinking: "分析问题", signature: "ErUBSig123" },
+			{ type: "redacted_thinking", data: "EmwKRedacted" },
+			{ type: "text", text: "我来查一下" },
+			{ type: "tool_use", id: "toolu_1", name: "tavily_search", input: { query: "claude" } },
+		],
+	});
+
+	// 无 thinking 块时只保留 text + tool_use
+	const plain = JSON.parse(
+		buildRequest(claudeCfg, "sys", [
+			text("查一下"),
+			{ role: "assistant", parts: [], toolCalls: [{ id: "toolu_2", name: "tavily_search", arguments: { query: "x" } }] },
+			{ role: "tool", callId: "toolu_2", content: "结果" },
+		]).body,
+	);
+	assert.deepEqual(plain.messages[1], {
+		role: "assistant",
+		content: [{ type: "tool_use", id: "toolu_2", name: "tavily_search", input: { query: "x" } }],
+	});
 });

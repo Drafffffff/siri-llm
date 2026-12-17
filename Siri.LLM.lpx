@@ -6,7 +6,7 @@
 #!loon_version=3.5.1(978)
 #!homepage=https://github.com/Drafffffff/siri-llm
 #!icon=https://raw.githubusercontent.com/Drafffffff/siri-llm/main/icons/siri-llm.png
-#!date=2026-12-17 12:59:08
+#!date=2026-12-17 13:16:04
 
 [Argument]
 Provider = select,"grok","claude","openai","gemini","deepseek","relay",tag=[对话] 现在用哪一家,desc=grok: Grok（xAI）；claude: Claude（Anthropic）；openai: ChatGPT（OpenAI）；gemini: Gemini（Google）；deepseek: DeepSeek；relay: 普通中转（OpenAI 兼容）；想换一家，只改这一项。

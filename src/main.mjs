@@ -243,6 +243,11 @@ export async function converse(cfg, messages, started, { maxRounds = MAX_TOOL_RO
 			role: "assistant",
 			parts: reply.text ? [{ type: "text", text: reply.text }] : [],
 			toolCalls: reply.toolCalls,
+			...(reply.reasoningContent !== undefined && { reasoningContent: reply.reasoningContent }),
+			...(reply.extraContent !== undefined && { extraContent: reply.extraContent }),
+			...(reply.thoughtSignature !== undefined && { thoughtSignature: reply.thoughtSignature }),
+			...(reply.thinkingBlocks?.length && { thinkingBlocks: reply.thinkingBlocks }),
+			...(reply.reasoningItems?.length && { reasoningItems: reply.reasoningItems }),
 		});
 		conversation.push(...toolMessages);
 

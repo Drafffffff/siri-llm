@@ -163,13 +163,24 @@ test("apiRoot：整条接口地址（含 /responses）也能还原成前缀", ()
 const responsesBody = output => JSON.stringify({ id: "resp_1", object: "response", status: "completed", error: null, output });
 const message = (...parts) => ({ type: "message", role: "assistant", content: parts });
 
-test("parseResponse（OpenAI Responses）：取 message 里的 output_text；reasoning 条目不要；function_call 变成工具调用", () => {
+test("parseResponse（OpenAI Responses）：取 message 里的 output_text；含 function_call 时保留 reasoning 条目与 rawArguments 供多轮回传", () => {
+	const reasoning = { type: "reasoning", id: "rs_1", summary: [{ type: "summary_text", text: "想了很久" }], encrypted_content: "enc_abc" };
+	const rawArgs = '{"prompt":"a cat","caption":"一只猫"}';
 	const body = responsesBody([
-		{ type: "reasoning", id: "rs_1", summary: [{ type: "summary_text", text: "想了很久" }] },
+		reasoning,
 		message({ type: "output_text", text: "你好，", annotations: [] }, { type: "output_text", text: "世界" }),
-		{ type: "function_call", call_id: "call_1", name: "generate_image", arguments: '{"prompt":"a cat","caption":"一只猫"}' },
+		{ type: "function_call", call_id: "call_1", name: "generate_image", arguments: rawArgs },
 	]);
-	assert.deepEqual(parseResponse(200, body), { text: "你好，世界", toolCalls: [{ id: "call_1", name: "generate_image", arguments: { prompt: "a cat", caption: "一只猫" } }] });
+	assert.deepEqual(parseResponse(200, body), {
+		text: "你好，世界",
+		toolCalls: [{ id: "call_1", name: "generate_image", arguments: { prompt: "a cat", caption: "一只猫" }, rawArguments: rawArgs }],
+		reasoningItems: [reasoning],
+	});
+	// 不含 function_call 时不附带 reasoningItems
+	assert.deepEqual(parseResponse(200, responsesBody([reasoning, message({ type: "output_text", text: "纯回答" })])), {
+		text: "纯回答",
+		toolCalls: [],
+	});
 });
 
 test("parseResponse（OpenAI Responses）：content 是字符串、拒绝回答、只有 output_text 字段、没写完的（incomplete）都能处理", () => {
@@ -179,7 +190,7 @@ test("parseResponse（OpenAI Responses）：content 是字符串、拒绝回答�
 	assert.deepEqual(parseResponse(200, responsesBody([])), { text: "", toolCalls: [] });
 	const partial = JSON.stringify({ status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, output: [message({ type: "output_text", text: "写到一半" })] });
 	assert.equal(parseResponse(200, partial).text, "写到一半");
-	assert.deepEqual(parseResponse(200, responsesBody([{ type: "function_call", name: "f", arguments: "不是 JSON" }])).toolCalls, [{ id: "call_1", name: "f", arguments: {} }]);
+	assert.deepEqual(parseResponse(200, responsesBody([{ type: "function_call", name: "f", arguments: "不是 JSON" }])).toolCalls, [{ id: "call_1", name: "f", arguments: {}, rawArguments: "不是 JSON" }]);
 });
 
 test("parseResponse（OpenAI Responses）：服务商报错（HTTP 错误、失败状态）都抛出中文信息", () => {
@@ -273,4 +284,58 @@ test("callModel（Azure OpenAI）：发到部署地址，带 api-version 和 api
 	assert.equal(up.requests[0].url, "/openai/deployments/dep1/chat/completions?api-version=2024-10-21");
 	assert.equal(up.requests[0].headers["api-key"], "k1");
 	assert.equal(up.requests[0].headers.authorization, undefined);
+});
+
+test("buildRequest（OpenAI Responses / Azure）：reasoning 条目与 extra_content / thought_signature / reasoning_content 原样透传，无扩展时不添多余字段", () => {
+	const reasoning = { type: "reasoning", id: "rs_9", summary: [{ type: "summary_text", text: "推理摘要" }], encrypted_content: "gAAAAAB_enc" };
+	const respCfg = custom({ Format: "responses" });
+	const respBody = JSON.parse(
+		buildRequest(respCfg, "sys", [
+			text("查一下"),
+			{
+				role: "assistant",
+				parts: [],
+				reasoningItems: [reasoning],
+				toolCalls: [{ id: "fc_9", name: "tavily_search", arguments: { query: "x" }, rawArguments: '{ "query": "x" }' }],
+			},
+			{ role: "tool", callId: "fc_9", content: "done" },
+		]).body,
+	);
+	assert.deepEqual(respBody.input, [
+		{ role: "user", content: [{ type: "input_text", text: "查一下" }] },
+		reasoning,
+		{ type: "function_call", call_id: "fc_9", name: "tavily_search", arguments: '{ "query": "x" }' },
+		{ type: "function_call_output", call_id: "fc_9", output: "done" },
+	]);
+
+	// 无 reasoningItems 时不添加多余项
+	const plainResp = JSON.parse(
+		buildRequest(respCfg, "sys", [
+			text("查一下"),
+			{ role: "assistant", parts: [], toolCalls: [{ id: "fc_10", name: "tavily_search", arguments: { query: "y" } }] },
+			{ role: "tool", callId: "fc_10", content: "done" },
+		]).body,
+	);
+	assert.deepEqual(
+		plainResp.input.map(item => item.type ?? item.role),
+		["user", "function_call", "function_call_output"],
+	);
+
+	// Azure 也支持透传且无扩展时保持干净
+	const azureCfg = custom({ Format: "azure", URL: "https://res.openai.azure.com", Model: "dep" });
+	const azureWithExt = JSON.parse(
+		buildRequest(azureCfg, "sys", [
+			text("hi"),
+			{
+				role: "assistant",
+				parts: [],
+				reasoningContent: "思考",
+				extraContent: { google: { thought_signature: "msig" } },
+				toolCalls: [{ id: "az_1", name: "tavily_search", arguments: { query: "a" }, extraContent: { google: { thought_signature: "csig" } } }],
+			},
+		]).body,
+	);
+	assert.equal(azureWithExt.messages[2].reasoning_content, "思考");
+	assert.deepEqual(azureWithExt.messages[2].extra_content, { google: { thought_signature: "msig" } });
+	assert.deepEqual(azureWithExt.messages[2].tool_calls[0].extra_content, { google: { thought_signature: "csig" } });
 });
