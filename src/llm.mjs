@@ -149,11 +149,82 @@ function openAIContent(parts) {
 }
 
 /**
+ * 工具调用编号：优先沿用上游给的 id / call_id，缺省时按顺序生成稳定的回退编号。
+ * @param {unknown} raw 原始编号
+ * @param {number} index 在本轮工具调用里的序号（从 0 开始）
+ * @returns {string} 非空的工具调用编号
+ */
+function callId(raw, index) {
+	return typeof raw === "string" && raw.trim() ? raw.trim() : `call_${index + 1}`;
+}
+
+/**
+ * 工具调用参数序列化成 JSON 字符串（OpenAI / Responses 回传 tool_calls 时要求字符串）。
+ * @param {unknown} args 参数对象或文本
+ * @returns {string} JSON 字符串
+ */
+function stringifyToolArgs(args) {
+	if (typeof args === "string") return args;
+	try {
+		return JSON.stringify(args ?? {});
+	} catch {
+		return "{}";
+	}
+}
+
+/**
+ * 工具执行结果转成字符串，供各协议回传给模型。
+ * @param {unknown} content 工具结果
+ * @returns {string} 文本
+ */
+const toolOutputText = content => (typeof content === "string" ? content : JSON.stringify(content ?? ""));
+
+/**
  * 内部 part → Anthropic content block。
  * @param {object} part 内部消息片段
  * @returns {object} text 或 image block
  */
 const anthropicBlock = part => (part.type === "text" ? { type: "text", text: part.text } : { type: "image", source: { type: "base64", media_type: part.mime, data: part.data } });
+
+/**
+ * 内部消息数组 → Anthropic messages。
+ * 助手带工具调用时拼成 text/image + tool_use content blocks；
+ * 连续的 role:"tool" 消息合并进同一条 user 消息的 tool_result blocks（Anthropic 要求 user / assistant 严格交替）。
+ * @param {object[]} messages 内部消息
+ * @returns {object[]} Anthropic 格式的 messages
+ */
+function anthropicMessages(messages) {
+	const out = [];
+	for (const m of messages) {
+		if (m.role === "tool") {
+			const block = {
+				type: "tool_result",
+				tool_use_id: m.callId,
+				content: toolOutputText(m.content),
+				...(m.isError && { is_error: true }),
+			};
+			const prev = out.at(-1);
+			if (prev?.role === "user" && prev._toolResult) prev.content.push(block);
+			else out.push({ role: "user", content: [block], _toolResult: true });
+			continue;
+		}
+		if (m.role === "assistant" && m.toolCalls?.length) {
+			const content = [
+				...(m.parts ?? []).map(anthropicBlock),
+				...m.toolCalls.map((call, index) => ({
+					type: "tool_use",
+					id: callId(call.id, index),
+					name: call.name,
+					input: call.arguments && typeof call.arguments === "object" && !Array.isArray(call.arguments) ? call.arguments : {},
+				})),
+			];
+			out.push({ role: "assistant", content });
+			continue;
+		}
+		out.push({ role: m.role, content: m.parts.map(anthropicBlock) });
+	}
+	return out.map(({ _toolResult, ...item }) => item);
+}
 
 /**
  * 内部 part → OpenAI Responses 的 content。用户的文字是 input_text、图片是 input_image，助手说过的话是 output_text。
@@ -162,6 +233,54 @@ const anthropicBlock = part => (part.type === "text" ? { type: "text", text: par
  * @returns {object} input_text / output_text / input_image
  */
 const responsesPart = (role, part) => (part.type === "text" ? { type: role === "assistant" ? "output_text" : "input_text", text: part.text } : { type: "input_image", image_url: `data:${part.mime};base64,${part.data}` });
+
+/**
+ * 内部消息数组 → OpenAI Responses 的 input 条目列表。
+ * 支持普通消息、assistant 工具调用（function_call）以及工具返回（function_call_output）。
+ * @param {object[]} messages 内部消息
+ * @returns {object[]} Responses 格式的 input
+ */
+function responsesInput(messages) {
+	const items = [];
+	for (const m of messages) {
+		if (m.role === "tool") {
+			items.push({ type: "function_call_output", call_id: m.callId, output: toolOutputText(m.content) });
+			continue;
+		}
+		if (m.role === "assistant" && m.toolCalls?.length) {
+			if (m.parts?.length) items.push({ role: "assistant", content: m.parts.map(part => responsesPart("assistant", part)) });
+			for (const [index, call] of m.toolCalls.entries()) {
+				items.push({ type: "function_call", call_id: callId(call.id, index), name: call.name, arguments: stringifyToolArgs(call.arguments) });
+			}
+			continue;
+		}
+		items.push({ role: m.role, content: m.parts.map(part => responsesPart(m.role, part)) });
+	}
+	return items;
+}
+
+/**
+ * 内部消息 → OpenAI / Azure Chat Completions 消息。
+ * @param {object} m 内部消息
+ * @returns {object} OpenAI Chat 格式的消息
+ */
+function openAIMessage(m) {
+	if (m.role === "tool") {
+		return { role: "tool", tool_call_id: m.callId, content: toolOutputText(m.content) };
+	}
+	if (m.role === "assistant" && m.toolCalls?.length) {
+		return {
+			role: "assistant",
+			content: m.parts?.length ? openAIContent(m.parts) : null,
+			tool_calls: m.toolCalls.map((call, index) => ({
+				id: callId(call.id, index),
+				type: "function",
+				function: { name: call.name, arguments: stringifyToolArgs(call.arguments) },
+			})),
+		};
+	}
+	return { role: m.role, content: openAIContent(m.parts) };
+}
 
 /**
  * Azure OpenAI 的接口地址：{资源地址}/openai/deployments/{部署名}{接口}?api-version=…
@@ -189,11 +308,11 @@ function setTools(body, tools, serverTools, shape) {
  * 自定义服务商里填的「额外请求头」「额外请求体参数」最后合并进去，同名的以用户填的为准。
  * @param {object} cfg resolveConfig 的成功结果
  * @param {string} system 系统提示词
- * @param {{role:string,parts:object[]}[]} messages 内部消息
- * @param {{maxTokens?:number,tools?:{name:string,description:string,parameters:object}[],serverTools?:object[]}} [options] maxTokens 覆盖 cfg.maxTokens；tools 是可以让模型调用的工具；serverTools 是服务商自己执行的工具（如 DeepSeek 联网搜索），原样放进 tools
+ * @param {object[]} messages 内部消息（支持普通 user/assistant、assistant toolCalls 与 role:"tool" 结果消息）
+ * @param {{maxTokens?:number,tools?:{name:string,description:string,parameters:object}[],serverTools?:object[],toolChoice?:"none"|"auto"}} [options] maxTokens 覆盖 cfg.maxTokens；tools 是可以让模型调用的工具；serverTools 是服务商自己执行的工具（如 DeepSeek 联网搜索），原样放进 tools；toolChoice 为 "none" 时要求模型收口直接回答
  * @returns {{url:string,headers:Record<string,string>,body:string}} 请求
  */
-export function buildRequest(cfg, system, messages, { maxTokens = cfg.maxTokens, tools, serverTools } = {}) {
+export function buildRequest(cfg, system, messages, { maxTokens = cfg.maxTokens, tools, serverTools, toolChoice } = {}) {
 	const headers = requestHeaders(cfg, { "Content-Type": "application/json" });
 	const finish = (url, body) => ({ url, headers, body: JSON.stringify({ ...body, ...cfg.body }) });
 	if (cfg.format === "anthropic") {
@@ -201,26 +320,29 @@ export function buildRequest(cfg, system, messages, { maxTokens = cfg.maxTokens,
 			model: cfg.model,
 			max_tokens: maxTokens || ANTHROPIC_DEFAULT_MAX_TOKENS,
 			system,
-			messages: messages.map(m => ({ role: m.role, content: m.parts.map(anthropicBlock) })),
+			messages: anthropicMessages(messages),
 		};
 		setTools(body, tools, serverTools, t => ({ name: t.name, description: t.description, input_schema: t.parameters }));
+		if (body.tools && toolChoice === "none") body.tool_choice = { type: "none" };
 		return finish(endpoint(cfg.baseURL, "/messages"), body);
 	}
 	if (cfg.format === "responses") {
 		// store: false —— 不让服务商替你保存这次对话
-		const body = { model: cfg.model, stream: false, store: false, instructions: system, input: messages.map(m => ({ role: m.role, content: m.parts.map(part => responsesPart(m.role, part)) })) };
+		const body = { model: cfg.model, stream: false, store: false, instructions: system, input: responsesInput(messages) };
 		if (maxTokens) body.max_output_tokens = maxTokens;
 		setTools(body, tools, serverTools, t => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters }));
+		if (body.tools && toolChoice === "none") body.tool_choice = "none";
 		return finish(endpoint(cfg.baseURL, "/responses"), body);
 	}
 	const body = {
 		model: cfg.model,
 		stream: false,
-		messages: [{ role: "system", content: system }, ...messages.map(m => ({ role: m.role, content: openAIContent(m.parts) }))],
+		messages: [{ role: "system", content: system }, ...messages.map(openAIMessage)],
 	};
 	// 不默认限制长度：GPT-5 / o 系列等推理模型不接受 max_tokens，且会把额度花在思考上
 	if (maxTokens) body[cfg.maxTokensField ?? "max_tokens"] = maxTokens;
 	setTools(body, tools, serverTools, t => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } }));
+	if (body.tools && toolChoice === "none") body.tool_choice = "none";
 	return finish(cfg.format === "azure" ? azureEndpoint(cfg, "/chat/completions") : endpoint(cfg.baseURL, "/chat/completions"), body);
 }
 
@@ -265,7 +387,7 @@ function toolArguments(raw) {
  * 从 OpenAI Responses 的返回里取出回答和工具调用。output 是一串条目：
  * message（里面的 output_text 是回答）、function_call（工具调用）、reasoning（思考，不要）。
  * @param {{output:object[],output_text?:string}} json 解析后的响应
- * @returns {{text:string,toolCalls:{name:string,arguments:object}[]}} 回答文本与工具调用
+ * @returns {{text:string,toolCalls:{id:string,name:string,arguments:object}[]}} 回答文本与工具调用
  */
 function extractResponses(json) {
 	const parts = json.output
@@ -281,12 +403,45 @@ function extractResponses(json) {
 		.join("");
 	return {
 		text: text || refusal || (typeof json.output_text === "string" ? json.output_text : ""),
-		toolCalls: json.output.filter(item => item.type === "function_call").map(item => ({ name: item.name, arguments: toolArguments(item.arguments) })),
+		toolCalls: json.output
+			.filter(item => item.type === "function_call")
+			.map((item, index) => ({ id: callId(item.call_id ?? item.id, index), name: item.name, arguments: toolArguments(item.arguments) })),
 	};
 }
 
 /** 最多保留多少条网址引用，免得一个响应事件太大 */
 export const MAX_CITATIONS = 20;
+
+/**
+ * 把一条原始引用（字符串、{ title, url } 或 { type: "url_citation", url_citation }）归整后追加到 out，按网址去重，只收 http(s)，最多 MAX_CITATIONS 条。
+ * @param {unknown} item 原始引用
+ * @param {object[]} out 目标数组
+ * @param {Set<string>} seen 已收录的网址集合
+ */
+function pushCitation(item, out, seen) {
+	if (out.length >= MAX_CITATIONS) return;
+	const cite = item?.url_citation ?? item;
+	const url = typeof item === "string" ? item.trim() : typeof cite?.url === "string" ? cite.url.trim() : "";
+	if (!/^https?:\/\/\S+$/i.test(url) || seen.has(url)) return;
+	seen.add(url);
+	const title = typeof cite?.title === "string" ? cite.title.replace(/\s+/g, " ").trim() : "";
+	out.push({ type: "url_citation", url_citation: { index: out.length, title: title || url, url } });
+}
+
+/**
+ * 合并多组网址引用（例如模型原生引用与 Tavily 搜索结果），统一成 Siri 认的 url_citation，按网址去重、只收 http(s)、最多 MAX_CITATIONS 条。
+ * @param {...(object[]|string[]|undefined)} lists 一组或多组引用列表
+ * @returns {object[]} 合并并重新编号后的 url_citation 数组
+ */
+export function mergeAnnotations(...lists) {
+	const out = [];
+	const seen = new Set();
+	for (const list of lists) {
+		if (!Array.isArray(list)) continue;
+		for (const item of list) pushCitation(item, out, seen);
+	}
+	return out;
+}
 
 /**
  * 从响应里取出网址引用，统一成 Siri 认的 { type: "url_citation", url_citation: { index, title, url } }，按网址去重，只收 http(s)。
@@ -298,15 +453,7 @@ export const MAX_CITATIONS = 20;
  * @returns {object[]} out
  */
 export function extractAnnotations(json, out = [], seen = new Set()) {
-	const push = item => {
-		if (out.length >= MAX_CITATIONS) return;
-		const cite = item?.url_citation ?? item;
-		const url = typeof item === "string" ? item.trim() : typeof cite?.url === "string" ? cite.url.trim() : "";
-		if (!/^https?:\/\/\S+$/i.test(url) || seen.has(url)) return;
-		seen.add(url);
-		const title = typeof cite?.title === "string" ? cite.title.replace(/\s+/g, " ").trim() : "";
-		out.push({ type: "url_citation", url_citation: { index: out.length, title: title || url, url } });
-	};
+	const push = item => pushCitation(item, out, seen);
 	const collect = list => {
 		if (Array.isArray(list)) for (const item of list) push(item);
 	};
@@ -335,7 +482,7 @@ export function extractAnnotations(json, out = [], seen = new Set()) {
 /**
  * 从一个 JSON 对象里取出回答和工具调用（OpenAI / OpenAI Responses / Anthropic 三种格式，含流式分片）。
  * @param {object} json 解析后的响应
- * @returns {{text:string,toolCalls:{name:string,arguments:object}[]}} 回答文本与工具调用
+ * @returns {{text:string,toolCalls:{id:string,name:string,arguments:object}[]}} 回答文本与工具调用
  */
 function extractAnswer(json) {
 	if (json.type === "error" || json.error) throw new UpstreamError(`上游报错：${errorMessage(JSON.stringify(json))}`);
@@ -352,7 +499,9 @@ function extractAnswer(json) {
 				.filter(block => block.type === "text")
 				.map(block => block.text)
 				.join(""),
-			toolCalls: json.content.filter(block => block.type === "tool_use").map(block => ({ name: block.name, arguments: toolArguments(block.input) })),
+			toolCalls: json.content
+				.filter(block => block.type === "tool_use")
+				.map((block, index) => ({ id: callId(block.id, index), name: block.name, arguments: toolArguments(block.input) })),
 		};
 	}
 	// OpenAI：message.content 可能是字符串或分段数组；流式分片是 delta.content
@@ -361,7 +510,7 @@ function extractAnswer(json) {
 	const content = message?.content ?? choice?.delta?.content ?? message?.refusal;
 	return {
 		text: Array.isArray(content) ? content.map(part => part.text ?? "").join("") : typeof content === "string" ? content : "",
-		toolCalls: (message?.tool_calls ?? []).map(call => ({ name: call.function?.name, arguments: toolArguments(call.function?.arguments) })),
+		toolCalls: (message?.tool_calls ?? []).map((call, index) => ({ id: callId(call.id, index), name: call.function?.name, arguments: toolArguments(call.function?.arguments) })),
 	};
 }
 
@@ -441,14 +590,14 @@ export function stripThinking(text) {
 /**
  * 调用模型并返回完整回答。连接被对方断开、或上游回 503（太忙）且时间够用时，会自动重发一次（见 fetchWithRetry）。
  * @param {object} cfg resolveConfig 的成功结果
- * @param {{role:string,parts:object[]}[]} messages 内部消息
- * @param {{maxTokens?:number,timeout?:number,tools?:object[],serverTools?:object[],now?:Date,system?:string}} [options] 覆盖 cfg 里的 maxTokens / timeout（秒）、系统提示词（默认用 cfg.system，写作工具用自己的），可调用的工具、服务商自己执行的工具（见 buildRequest），以及写进系统提示词的「当前时间」（默认取现在，测试时可以传入）
- * @returns {Promise<{text:string,toolCalls:{name:string,arguments:object}[],annotations?:object[]}>} 回答文本、工具调用和网址引用
+ * @param {object[]} messages 内部消息
+ * @param {{maxTokens?:number,timeout?:number,tools?:object[],serverTools?:object[],toolChoice?:"none"|"auto",now?:Date,system?:string}} [options] 覆盖 cfg 里的 maxTokens / timeout（秒）、系统提示词（默认用 cfg.system，写作工具用自己的），可调用的工具、服务商自己执行的工具（见 buildRequest），toolChoice，以及写进系统提示词的「当前时间」（默认取现在，测试时可以传入）
+ * @returns {Promise<{text:string,toolCalls:{id:string,name:string,arguments:object}[],annotations?:object[]}>} 回答文本、工具调用和网址引用
  * @throws {UpstreamError} 网络失败、非 2xx、上游报错时，message 是可直接给用户看的中文
  */
-export async function callModel(cfg, messages, { maxTokens, timeout = cfg.timeout, tools, serverTools, now = new Date(), system = cfg.system } = {}) {
+export async function callModel(cfg, messages, { maxTokens, timeout = cfg.timeout, tools, serverTools, toolChoice, now = new Date(), system = cfg.system } = {}) {
 	// 每次请求都在系统提示词最后附上手机上的当前时间（见 src/now.mjs）
-	const request = buildRequest(cfg, `${system}\n\n${describeNow(now)}`, messages, { ...(maxTokens !== undefined && { maxTokens }), tools, serverTools });
+	const request = buildRequest(cfg, `${system}\n\n${describeNow(now)}`, messages, { ...(maxTokens !== undefined && { maxTokens }), tools, serverTools, toolChoice });
 	let response;
 	try {
 		response = await fetchWithRetry({ url: request.url, method: "POST", headers: request.headers, body: request.body, timeout, ...(cfg.policy && { policy: cfg.policy }) });

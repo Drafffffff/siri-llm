@@ -145,6 +145,8 @@ RULES.VisionPrompt = raw => {
 // 接管项的开关，和联网搜索的开关
 for (const { arg } of FEATURES) RULES[arg] = toggle;
 RULES.WebSearch = toggle;
+RULES.TavilySearch = toggle;
+RULES.TavilyKey = secret("Tavily 的密钥");
 // 每家服务商的密钥和模型名称
 for (const { arg, label } of Object.values(PROVIDERS)) {
 	RULES[`${arg}Key`] = secret(`${label} 的密钥`);

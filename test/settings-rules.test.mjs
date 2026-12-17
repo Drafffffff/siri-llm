@@ -131,13 +131,15 @@ test("创作提示词：和系统提示词一样（保留引号、换行，统�
 });
 
 test("接管项和联网搜索的开关：说「开」或「关」的各种写法都认，统一存成 1 / 0；乱写拒绝", () => {
-	for (const name of ["EnableChat", "EnableCompose", "EnableVision", "EnableAccount", "WebSearch"]) {
+	for (const name of ["EnableChat", "EnableCompose", "EnableVision", "EnableAccount", "WebSearch", "TavilySearch"]) {
 		for (const on of ["1", "true", "ON", " yes ", "开", "打开", "开启", "启用"]) assert.deepEqual(check(name, on), { value: "1" }, `${name} ${on}`);
 		for (const off of ["0", "false", "Off", "no", "关", "关闭", "禁用"]) assert.deepEqual(check(name, off), { value: "0" }, `${name} ${off}`);
 		for (const bad of ["", "2", "maybe", "开关", "-1", "1.0"]) assert.match(check(name, bad).error, /开关只能填 1（打开）或 0（关闭）/, `${name} ${bad}`);
 	}
 	assert.deepEqual(check("EnableChat", 1), { value: "1" }, "数字也接受");
 	assert.deepEqual(check("EnableChat", 0), { value: "0" });
+	assert.deepEqual(check("TavilyKey", "Bearer tvly-abc123"), { value: "tvly-abc123" });
+	assert.match(check("TavilyKey", "tvly 中文").error, /Tavily 的密钥里有空格或中文/);
 });
 
 test("视觉智能提示词：和系统提示词一样（保留引号、换行，统一换行符，限制长度）；出错说明里说的是视觉智能提示词", () => {

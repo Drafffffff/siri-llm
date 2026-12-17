@@ -101,8 +101,8 @@ test("parseResponse：OpenAI 的工具调用（参数是 JSON 字符串；参数
 	const call = args => ({ choices: [{ finish_reason: "tool_calls", message: { content: "我来画", tool_calls: [{ id: "c1", type: "function", function: { name: "generate_image", arguments: args } }] } }] });
 	const reply1 = parseResponse(200, JSON.stringify(call(JSON.stringify({ prompt: "a penguin", caption: "小企鹅" }))));
 	assert.equal(reply1.text, "我来画");
-	assert.deepEqual(reply1.toolCalls, [{ name: "generate_image", arguments: { prompt: "a penguin", caption: "小企鹅" } }]);
-	assert.deepEqual(parseResponse(200, JSON.stringify(call("{坏的"))).toolCalls, [{ name: "generate_image", arguments: {} }]);
+	assert.deepEqual(reply1.toolCalls, [{ id: "c1", name: "generate_image", arguments: { prompt: "a penguin", caption: "小企鹅" } }]);
+	assert.deepEqual(parseResponse(200, JSON.stringify(call("{坏的"))).toolCalls, [{ id: "c1", name: "generate_image", arguments: {} }]);
 });
 
 test("parseResponse：Claude 只取 text block，忽略思考；tool_use 变成工具调用", () => {
@@ -115,7 +115,7 @@ test("parseResponse：Claude 只取 text block，忽略思考；tool_use 变成�
 			{ type: "tool_use", id: "t1", name: "generate_image", input: { prompt: "a cat", caption: "猫" } },
 		],
 	});
-	assert.deepEqual(parseResponse(200, body), { text: "你好！", toolCalls: [{ name: "generate_image", arguments: { prompt: "a cat", caption: "猫" } }] });
+	assert.deepEqual(parseResponse(200, body), { text: "你好！", toolCalls: [{ id: "t1", name: "generate_image", arguments: { prompt: "a cat", caption: "猫" } }] });
 });
 
 test("parseResponse：错误会变成可读的中文信息，并带上状态码", () => {

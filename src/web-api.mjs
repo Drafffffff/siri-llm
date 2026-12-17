@@ -3,7 +3,7 @@ import { ARGUMENTS } from "./arguments.mjs";
 import { cachedBalance, getBalance, supportsBalance } from "./balance.mjs";
 import { bytesToBase64 } from "./bytes.mjs";
 import { DEFAULT_COMPOSE_PROMPT } from "./compose.mjs";
-import { TIMEOUT, defaultSystemPrompt, maskKey, resolveConfig, resolveImageConfig } from "./config.mjs";
+import { TIMEOUT, defaultSystemPrompt, maskKey, resolveConfig, resolveImageConfig, resolveTavilyConfig } from "./config.mjs";
 import { USER_AGENT } from "./constants.mjs";
 import { CUSTOM_FIELDS, FORMATS, MAX_CUSTOM, TEMPLATES, customName, parseIds, parseProviderId } from "./custom.mjs";
 import { describeFeatures } from "./features.mjs";
@@ -16,6 +16,7 @@ import { clearSettings, loadArgs, readSettings, saveSettings } from "./settings.
 import { isSettingName, normalizeValues } from "./settings-rules.mjs";
 import { readState, recordTest, resetStats } from "./state.mjs";
 import { testModel } from "./test-model.mjs";
+import { searchTavily } from "./tools.mjs";
 import { DEFAULT_VISION_PROMPT } from "./vision.mjs";
 
 /**
@@ -25,7 +26,7 @@ import { DEFAULT_VISION_PROMPT } from "./vision.mjs";
  */
 
 /** 各个操作最多等多少秒。浏览器等不到数据超过一分钟就会放弃，所以都要比 60 小 */
-const WAIT = { test: 50, models: 15, draw: 55, balance: 8 };
+const WAIT = { test: 50, models: 15, draw: 55, balance: 8, tavily: 15 };
 const DRAW_PROMPT = "a baby penguin on an ice floe, flat illustration";
 /** 版本号：打包时由 esbuild 换成 package.json 里的值（见 bundle-options.mjs）；直接运行源码（测试、本地预览）时没有，面板里显示「开发版」 */
 const VERSION = typeof __SIRI_LLM_VERSION__ === "undefined" ? "" : __SIRI_LLM_VERSION__;
@@ -50,7 +51,7 @@ const plain = text => text.replace(/\uff08[A-Za-z]+\uff09/g, "");
 /** 每个参数的默认值（来自模块参数表） */
 const DEFAULTS = Object.fromEntries(ARGUMENTS.map(({ name, value }) => [name, value]));
 /** 存密钥的那些参数：值不会出现在任何响应里 */
-const SECRET_NAMES = new Set(Object.values(PROVIDERS).map(({ arg }) => `${arg}Key`));
+const SECRET_NAMES = new Set([...Object.values(PROVIDERS).map(({ arg }) => `${arg}Key`), "TavilyKey"]);
 
 /**
  * 给前端用的服务商清单。
@@ -63,15 +64,17 @@ const describeProviders = () =>
  * 把配置的结果整理成给前端看的一小段（不含密钥）。
  * @param {object} cfg resolveConfig 的结果
  * @param {object|null} image resolveImageConfig 的结果（对话配置不完整时 cfg 里没有它，所以单独传）
- * @returns {{ok:boolean,error?:string,label?:string,model?:string,image:null|{ok:boolean,label?:string,model?:string,error?:string}}} 概况
+ * @param {object|null} tavily resolveTavilyConfig 的结果
+ * @returns {{ok:boolean,error?:string,label?:string,model?:string,image:null|{ok:boolean,label?:string,model?:string,error?:string},tavily:null|{ok:boolean,error?:string}}} 概况
  */
-function summarize(cfg, image) {
+function summarize(cfg, image, tavily) {
 	return {
 		ok: cfg.ok,
 		...(cfg.ok ? {} : { error: plain(cfg.error) }),
 		label: cfg.label,
 		model: cfg.model,
 		image: image === null ? null : image.ok ? { ok: true, label: image.label, model: image.model } : { ok: false, error: plain(image.error) },
+		tavily: tavily === null ? null : tavily.ok ? { ok: true } : { ok: false, error: plain(tavily.error) },
 	};
 }
 
@@ -100,9 +103,11 @@ export function buildView() {
 	values.ImageProvider = resolveProviderName(args.ImageProvider ?? "") ?? values.ImageProvider;
 	const format = String(values.RelayFormat ?? "").toLowerCase();
 	values.RelayFormat = format === "claude" ? "anthropic" : format || "openai";
-	// 开关统一成 1 / 0（接管项没填、填空都是打开；联网搜索只有填 1 才是打开）
+	// 开关统一成 1 / 0（接管项没填、填空都是打开；联网搜索只有填 1 才是打开；Tavily 按 resolveTavilyConfig 判断）
+	const tavily = resolveTavilyConfig(args);
 	for (const item of features) values[item.arg] = item.enabled ? "1" : "0";
 	values.WebSearch = args.WebSearch === "1" ? "1" : "0";
+	values.TavilySearch = tavily ? "1" : "0";
 	// 自定义服务商：编号清单和每一份的设置；密钥和上面一样，只给「有没有填」和遮住的样子
 	const customIds = parseIds(args.CustomIds);
 	values.CustomIds = customIds.join(",");
@@ -136,7 +141,7 @@ export function buildView() {
 		secrets,
 		saved: Object.keys(readSettings()),
 		providers: describeProviders(),
-		builtin: { plain: defaultSystemPrompt(false), draw: defaultSystemPrompt(true), compose: DEFAULT_COMPOSE_PROMPT, vision: DEFAULT_VISION_PROMPT },
+		builtin: { plain: defaultSystemPrompt(false, tavily?.ok === true), draw: defaultSystemPrompt(true, tavily?.ok === true), compose: DEFAULT_COMPOSE_PROMPT, vision: DEFAULT_VISION_PROMPT },
 		limits: { timeout: TIMEOUT, custom: MAX_CUSTOM },
 		defaults: { userAgent: USER_AGENT },
 		formats: FORMATS,
@@ -145,7 +150,7 @@ export function buildView() {
 		features,
 		stats,
 		history: records.map(describeEntry),
-		config: summarize(cfg, resolveImageConfig(args)),
+		config: summarize(cfg, resolveImageConfig(args), tavily),
 		status: {
 			test: test ? describeTest(test) : "",
 			testOk: test ? test.ok : null,
@@ -275,6 +280,24 @@ async function balance() {
 	return { ok: true, balance: text ?? null, accountName: describeAccount(cfg, text) };
 }
 
+/**
+ * 用草稿里的 Tavily 密钥做一次轻量的搜索连通性测试。
+ * @param {{values?:object}} body values 是草稿
+ * @returns {Promise<{ok:boolean,ms?:number,count?:number,sample?:string,error?:string}>} 测试结果
+ */
+async function tavilyTest({ values }) {
+	const args = draftArgs(values);
+	const key = (args.TavilyKey ?? "").replace(/^Bearer\s+/i, "").trim();
+	if (!key) return { ok: false, error: "Tavily 的密钥没填。" };
+	const started = Date.now();
+	try {
+		const result = await searchTavily(key, { query: "Apple Siri", max_results: 2 }, { timeout: WAIT.tavily, ...(args.Policy && { policy: args.Policy }) });
+		return { ok: true, ms: Date.now() - started, count: result.count, sample: result.citations[0]?.title || result.answer || "连接正常" };
+	} catch (error) {
+		return { ok: false, ms: Date.now() - started, error: failureText(error) };
+	}
+}
+
 const ACTIONS = {
 	state: () => buildView(),
 	save,
@@ -282,6 +305,7 @@ const ACTIONS = {
 	models,
 	draw,
 	balance,
+	"tavily-test": tavilyTest,
 	/** 清掉面板里保存的设置，改回用模块参数（自定义服务商没有模块参数可退，保留） */
 	reset: () => {
 		clearSettings({ keepCustom: true });

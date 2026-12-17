@@ -169,7 +169,7 @@ test("parseResponse（OpenAI Responses）：取 message 里的 output_text；rea
 		message({ type: "output_text", text: "你好，", annotations: [] }, { type: "output_text", text: "世界" }),
 		{ type: "function_call", call_id: "call_1", name: "generate_image", arguments: '{"prompt":"a cat","caption":"一只猫"}' },
 	]);
-	assert.deepEqual(parseResponse(200, body), { text: "你好，世界", toolCalls: [{ name: "generate_image", arguments: { prompt: "a cat", caption: "一只猫" } }] });
+	assert.deepEqual(parseResponse(200, body), { text: "你好，世界", toolCalls: [{ id: "call_1", name: "generate_image", arguments: { prompt: "a cat", caption: "一只猫" } }] });
 });
 
 test("parseResponse（OpenAI Responses）：content 是字符串、拒绝回答、只有 output_text 字段、没写完的（incomplete）都能处理", () => {
@@ -179,7 +179,7 @@ test("parseResponse（OpenAI Responses）：content 是字符串、拒绝回答�
 	assert.deepEqual(parseResponse(200, responsesBody([])), { text: "", toolCalls: [] });
 	const partial = JSON.stringify({ status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, output: [message({ type: "output_text", text: "写到一半" })] });
 	assert.equal(parseResponse(200, partial).text, "写到一半");
-	assert.deepEqual(parseResponse(200, responsesBody([{ type: "function_call", name: "f", arguments: "不是 JSON" }])).toolCalls, [{ name: "f", arguments: {} }]);
+	assert.deepEqual(parseResponse(200, responsesBody([{ type: "function_call", name: "f", arguments: "不是 JSON" }])).toolCalls, [{ id: "call_1", name: "f", arguments: {} }]);
 });
 
 test("parseResponse（OpenAI Responses）：服务商报错（HTTP 错误、失败状态）都抛出中文信息", () => {

@@ -343,3 +343,39 @@ test("请求脚本（打包后）：DeepSeek 打开联网搜索后带联网工�
 	assert.deepEqual(up.requests[0].body.tools, [{ type: "deepseek_web_search" }, { type: "deepseek_read_url" }]);
 	assert.deepEqual(up.requests[0].body.thinking, { type: "disabled" });
 });
+
+test("请求脚本（打包后）：Tavily 多轮搜索工具闭环、来源卡片合并且 TavilyKey 永不落日志或面板响应", async t => {
+	const tavily = await startUpstream((_, res) => reply(res, { answer: "最新动态", results: [{ title: "Tavily News", url: "https://tavily.example.com/news", content: "打包后搜索正文。" }] }));
+	const llm = await startUpstream((_, res) => {
+		if (llm.requests.length === 1) {
+			return reply(res, { choices: [{ message: { content: null, tool_calls: [{ id: "b_1", type: "function", function: { name: "tavily_search", arguments: '{"query":"最新动态"}' } }] } }] });
+		}
+		return reply(res, openaiReply("打包后 Tavily 总结回答"));
+	});
+	t.after(() => Promise.all([tavily.close(), llm.close()]));
+
+	const surge = createSurge();
+	surge.route = url => (url === "https://api.tavily.com/search" ? `${tavily.url}/search` : url);
+	const secret = "tvly-BUNDLE-SECRET-9988776655";
+	const logs = [];
+	const argument = argString({ Provider: "relay", RelayURL: `${llm.url}/v1`, RelayModel: "m", RelayKey: "k", TavilySearch: "1", TavilyKey: secret, LogLevel: "ALL" });
+
+	const out = await runBundle("SiriLLM.request.js", { surge, logs, body: siriBody([{ type: "text", text: "查一下最新动态" }]), argument });
+	const frames = parseFrames(out.response.body);
+	assert.equal(joinDeltas(frames).json.content, "打包后 Tavily 总结回答");
+	const added = frames.filter(f => f.event.endsWith("text.annotations[].added"));
+	assert.equal(added.length, 1);
+	assert.equal(added[0].data[added[0].event].annotation.url_citation.url, "https://tavily.example.com/news");
+
+	// 设置面板 state 与 tavily-test 也不泄露 TavilyKey 明文
+	const entry = await runBundle("SiriLLM.web.js", { surge, logs, argument, method: "GET", url: `${WEB_ORIGIN}/gateway/oauth/banned` });
+	const webToken = new URL(entry.response.headers.Location).searchParams.get("t");
+	const stateRes = await webCall(surge, "state", { logs, argument, token: webToken });
+	const testRes = await webCall(surge, "tavily-test", { logs, argument, token: webToken });
+	assert.equal(testRes.response.status, 200);
+	assert.equal(JSON.parse(testRes.response.body).ok, true);
+	assert.ok(JSON.parse(stateRes.response.body).secrets.TavilyKey.hint, "只给遮蔽后的提示");
+	assert.ok(!stateRes.response.body.includes("BUNDLE-SECRET"));
+	assert.ok(!testRes.response.body.includes("BUNDLE-SECRET"));
+	assert.ok(!logs.join("\n").includes("BUNDLE-SECRET"), "日志不能包含 TavilyKey");
+});

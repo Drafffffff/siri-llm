@@ -35,7 +35,7 @@ export function client(boot) {
 	let saving = false;
 	let toastTimer = 0;
 	/** 只属于界面的临时状态 */
-	const ui = { page: "overview", open: {}, promptMode: {}, testText: "", testResult: null, testBusy: false, drawText: "", drawResult: null, drawBusy: false, balanceBusy: false, sheet: null };
+	const ui = { page: "overview", open: {}, promptMode: {}, testText: "", testResult: null, testBusy: false, drawText: "", drawResult: null, drawBusy: false, tavilyResult: null, tavilyBusy: false, balanceBusy: false, sheet: null };
 
 	/** 要当成元素属性（而不是网页标签属性）来设置的几项，它们的当前值和用户的操作有关 */
 	const LIVE = new Set(["value", "disabled", "selected"]);
@@ -622,21 +622,24 @@ export function client(boot) {
 	};
 
 	/** 联网搜索现在是不是打开（含还没保存的修改） */
+	const tavilyHasKey = () => (Object.hasOwn(draft, "TavilyKey") ? Boolean(draft.TavilyKey.trim()) : Boolean(view.secrets.TavilyKey));
+	const tavilyActive = () => val("TavilySearch") === "1" && tavilyHasKey();
 	const searchOn = () => Boolean(searchCapability()) && val("WebSearch") === "1";
-	const searchExclusiveOn = () => Boolean(searchCapability()?.exclusive) && val("WebSearch") === "1";
+	const searchExclusiveOn = () => !tavilyActive() && Boolean(searchCapability()?.exclusive) && val("WebSearch") === "1";
 
 	/** 联网搜索：开关 + 说明。当前服务商/格式不支持时不显示 */
 	const searchCard = () => {
 		const cap = searchCapability();
 		if (!cap) return null;
 		const on = val("WebSearch") === "1";
+		const override = tavilyActive();
 		return h(
 			"section",
 			{ class: "card" },
 			h(
 				"div",
 				{ class: "card-head" },
-				grow(h("h2", {}, "联网搜索"), h("p", { class: "hint" }, cap.hint)),
+				grow(h("h2", {}, "联网搜索"), h("p", { class: "hint" }, override ? cap.hint + "（当前优先使用 Tavily）" : cap.hint)),
 				switchControl(on, "联网搜索", next => {
 					edit("WebSearch", next ? "1" : "0");
 					renderPage();
@@ -646,9 +649,77 @@ export function client(boot) {
 				"div",
 				{ class: "explain" },
 				h("p", { class: "summary" }, "回答前先上网搜索，回答里附上来源卡片。"),
-				h("p", { class: "state" + (on ? " active" : "") }, cap.exclusive ? "打开：这时 Siri 不能画图。" : "打开：可与画图同时使用。"),
+				h("p", { class: "state" + (on ? " active" : "") }, override ? "打开：当前已启用 Tavily，将优先使用 Tavily 搜索。" : cap.exclusive ? "打开：这时 Siri 不能画图。" : "打开：可与画图同时使用。"),
 				h("p", { class: "state" + (on ? "" : " active") }, "关闭：只用模型自己的知识回答。"),
 			),
+		);
+	};
+
+	/** Tavily 搜索工具配置：开关 + 密钥 + 测试按钮。所有支持工具调用的模型通用（Shadowrocket 唯一配置入口） */
+	const tavilyCard = () => {
+		const on = val("TavilySearch") === "1";
+		const info = view.secrets.TavilyKey;
+		const clearing = Object.hasOwn(draft, "TavilyKey") && draft.TavilyKey === "";
+		const hasKey = tavilyHasKey();
+		const hintText = (enabled, ready) => (enabled && ready ? "已就绪 · 优先于服务商自带联网" : enabled ? "已开启，请先填写密钥" : "通用联网搜索，支持可调用工具的模型");
+		const hintEl = h("p", { class: "hint" }, hintText(on, hasKey));
+		const sw = switchControl(on, "Tavily 搜索", next => {
+			edit("TavilySearch", next ? "1" : "0");
+			renderPage();
+		});
+		let placeholder = "tvly-…";
+		if (info) placeholder = "已填写" + (info.hint ? " " + info.hint : "");
+		if (clearing) placeholder = "保存后会清除";
+		const input = h("input", {
+			type: "text",
+			class: "secret",
+			value: Object.hasOwn(draft, "TavilyKey") ? draft.TavilyKey : "",
+			placeholder,
+			autocomplete: "off",
+			autocapitalize: "off",
+			autocorrect: "off",
+			spellcheck: "false",
+			enterkeyhint: "done",
+			oninput: () => {
+				edit("TavilyKey", input.value);
+				// 填写密钥时若尚未手动关掉开关，自动开启方便使用（原地更新状态，不打断输入焦点）
+				if (input.value.trim() && val("TavilySearch") !== "1" && !Object.hasOwn(draft, "TavilySearch")) {
+					edit("TavilySearch", "1");
+					sw.setAttribute("aria-checked", "true");
+				}
+				hintEl.textContent = hintText(val("TavilySearch") === "1", tavilyHasKey());
+			},
+		});
+		const rows = [
+			row(h("span", { class: "label", onclick: () => input.focus() }, "密钥"), input),
+			info && !Object.hasOwn(draft, "TavilyKey")
+				? actionRow(
+						button({
+							text: "清除密钥",
+							small: true,
+							danger: true,
+							onclick: () => {
+								draft.TavilyKey = "";
+								syncBar();
+								renderPage();
+							},
+						}),
+					)
+				: null,
+			actionRow(button({ text: "测试搜索", small: true, busy: ui.tavilyBusy, onclick: runTavilyTest })),
+		];
+		if (ui.tavilyBusy) rows.push(wait("正在测试 Tavily 搜索，最多 15 秒。"));
+		else if (ui.tavilyResult) {
+			const r = ui.tavilyResult;
+			const meta = [r.ok ? "成功" : "失败", r.ms === undefined ? "" : seconds(r.ms), r.count !== undefined ? "返回 " + r.count + " 条" : ""].filter(Boolean).join(SEP);
+			rows.push(resultRow({ ok: r.ok, meta, body: r.ok ? r.sample : r.error }));
+		}
+		return h(
+			"section",
+			{ class: "card" },
+			h("div", { class: "card-head" }, grow(h("h2", {}, "Tavily 搜索"), hintEl), sw),
+			list(rows),
+			foot("在 app.tavily.com 创建密钥。开启后模型可调用 tavily_search 实时检索并附来源卡片。\n可与画图同时使用，不依赖服务商自带联网。"),
 		);
 	};
 
@@ -810,13 +881,13 @@ export function client(boot) {
 	/** 页面 → 里面的卡片（id 就是 renderOne 用的名字） */
 	const PAGES = [
 		{ id: "overview", label: "概览", glyph: "home", cards: ["hero", "stats", "takeover", "history"] },
-		{ id: "models", label: "模型", glyph: "cpu", cards: ["model", "search", "test", "image"] },
+		{ id: "models", label: "模型", glyph: "cpu", cards: ["model", "search", "tavily", "test", "image"] },
 		{ id: "prompts", label: "提示词", glyph: "text", cards: ["prompt:SystemPrompt", "prompt:ComposePrompt", "prompt:VisionPrompt"] },
 		{ id: "features", label: "接管", glyph: "toggle", cards: ["intro", "feature:vision", "feature:compose", "feature:chat", "feature:account"] },
 		{ id: "settings", label: "设置", glyph: "sliders", cards: ["look", "general", "maintenance", "about"] },
 	];
 
-	const BUILDERS = { hero: heroCard, stats: statsCard, takeover: takeoverCard, history: historyCard, model: modelCard, search: searchCard, test: testCard, image: imageCard, intro: introCard, look: lookCard, general: generalCard, maintenance: maintenanceCard, about: aboutCard };
+	const BUILDERS = { hero: heroCard, stats: statsCard, takeover: takeoverCard, history: historyCard, model: modelCard, search: searchCard, tavily: tavilyCard, test: testCard, image: imageCard, intro: introCard, look: lookCard, general: generalCard, maintenance: maintenanceCard, about: aboutCard };
 
 	/** 按 id 生成一张卡片 */
 	const build = id => {
@@ -1009,6 +1080,15 @@ export function client(boot) {
 		ui.drawResult = await api("draw", { values: draft, prompt: ui.drawText });
 		ui.drawBusy = false;
 		renderOne("image");
+	}
+
+	async function runTavilyTest() {
+		ui.tavilyBusy = true;
+		ui.tavilyResult = null;
+		renderOne("tavily");
+		ui.tavilyResult = await api("tavily-test", { values: draft });
+		ui.tavilyBusy = false;
+		renderOne("tavily");
 	}
 
 	async function clearStats() {

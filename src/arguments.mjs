@@ -35,6 +35,8 @@ export const ARGUMENTS = [
 	{ name: "RelayModel", value: "", desc: ["[中转] 模型名称", "按中转给的名称填写，必填。"] },
 	{ name: "RelayFormat", value: "openai", options: ["openai", "responses", "anthropic"], desc: ["[中转] 接口格式", "    ├ openai: OpenAI Chat 格式（/chat/completions）", "    ├ responses: OpenAI Responses 格式（/responses，支持 GPT 联网）", "    └ anthropic: Claude 格式（/messages，支持 Claude/Gemini 联网）", "不确定就保持 openai。"] },
 	{ name: "WebSearch", value: "0", options: ON_OFF, desc: ["[联网] 联网搜索", "    ├ 1: 先上网搜索再回答并附来源卡片", "    └ 0: 不联网（默认）", "支持 Responses、Claude 格式（含中转/自定义）以及 DeepSeek deepseek-flash。"] },
+	{ name: "TavilySearch", value: "0", options: ON_OFF, desc: ["[联网] Tavily 联网搜索", "    ├ 1: 通过 Tavily 搜索并附来源卡片（通用，支持所有可调用工具的模型）", "    └ 0: 关闭（默认）", "需填写 TavilyKey。开启后优先于服务商自带联网搜索，可与画图同时使用。"] },
+	{ name: "TavilyKey", value: "", desc: ["[联网] Tavily 密钥", "在 app.tavily.com 创建（tvly- 开头），配合 TavilySearch 使用。"] },
 	{
 		name: "ImageProvider",
 		value: "",

@@ -12,15 +12,17 @@ const PROMPT_TRIGGER = "用户是对 Siri 说「问千问」「让千问……�
 const PROMPT_TIME = "回答日期、星期、时间、节日、农历之类的问题时，以系统提示最后给出的「当前时间」为准，那是用户手机上的时间。";
 const PROMPT_DRAW = "用户要求画图、生成图片、换一张图，或修改、重绘已提供的照片时，调用 generate_image 工具。";
 const PROMPT_NO_DRAW = "你不能直接画图。用户要求画图时，如实说明，并给一段可以交给绘图工具的提示词。";
+const PROMPT_SEARCH = "需要查询最新资讯、实时信息、天气、价格或不确定的现实时，调用 tavily_search 工具上网搜索，再结合搜索结果简洁作答。";
 const PROMPT_VIDEO = "用户要求生成视频时，说明目前无法生成视频，并给一段可以交给视频工具的提示词。";
 const PROMPT_IMAGE_NOTICE = "如果用户消息里出现「[图片：…]」这样的占位说明，说明你看不到图片，请如实告诉用户，不要编造图片内容。";
 
 /**
  * 生成内置系统提示词。
  * @param {boolean} canDraw 是否配置了画图
+ * @param {boolean} [canSearch] 是否启用了实时联网搜索工具（如 Tavily）
  * @returns {string} 提示词
  */
-export const defaultSystemPrompt = canDraw => [...PROMPT_BASE, PROMPT_TRIGGER, PROMPT_TIME, canDraw ? PROMPT_DRAW : PROMPT_NO_DRAW, PROMPT_VIDEO, PROMPT_IMAGE_NOTICE].join("\n");
+export const defaultSystemPrompt = (canDraw, canSearch = false) => [...PROMPT_BASE, PROMPT_TRIGGER, PROMPT_TIME, canDraw ? PROMPT_DRAW : PROMPT_NO_DRAW, ...(canSearch ? [PROMPT_SEARCH] : []), PROMPT_VIDEO, PROMPT_IMAGE_NOTICE].join("\n");
 
 /** 账号名默认显示什么：模型名和余额（没有余额的服务商只显示模型名） */
 export const DEFAULT_ACCOUNT_TEXT = "{model} · {balance}";
@@ -162,6 +164,29 @@ function resolveCustomImage(args, id) {
 export const resolveImageConfig = args => resolveImage(args);
 
 /**
+ * 整理 Tavily 联网搜索配置。
+ * - TavilySearch 明确为 "0"：关闭（返回 null）
+ * - TavilySearch 为 "1"：开启，没填密钥时返回 { ok: false, error }
+ * - TavilySearch 未填（如 Shadowrocket 里只填了密钥）：填了密钥就自动启用，没填返回 null
+ * @param {Record<string, string>} args 参数
+ * @returns {null|{ok:true,key:string}|{ok:false,error:string}} null 表示未启用
+ */
+function resolveTavily(args) {
+	const key = (args.TavilyKey ?? "").replace(/^Bearer\s+/i, "").trim();
+	const flag = args.TavilySearch ?? "";
+	if (flag === "0") return null;
+	if (flag === "1") return key ? { ok: true, key } : { ok: false, error: "Tavily 的密钥（TavilyKey）没填。" };
+	return key ? { ok: true, key } : null;
+}
+
+/**
+ * 只整理 Tavily 联网搜索配置，不要求对话配置完整。设置面板单独显示状态或测试 Tavily 时用。
+ * @param {Record<string, string>} args 参数
+ * @returns {ReturnType<typeof resolveTavily>} null 表示未启用
+ */
+export const resolveTavilyConfig = args => resolveTavily(args);
+
+/**
  * 内置服务商的地址、格式、模型和密钥。
  * @param {string} name PROVIDERS 里的名称
  * @param {(key: string) => string} text 读取参数
@@ -218,7 +243,9 @@ export function resolveConfig(args) {
 	const base = customId ? resolveCustom(args, customId) : resolveBuiltin(name, text);
 	if (!base.ok) return base;
 
-	const search = text("WebSearch") === "1" ? resolveServerTools(base) : null;
+	const tavily = resolveTavily(args);
+	// 开启 Tavily 后优先使用 Tavily，避免与上游原生 serverTools 联网搜索冲突或和画图互斥
+	const search = !tavily?.ok && text("WebSearch") === "1" ? resolveServerTools(base) : null;
 	const image = search?.exclusive ? null : resolveImage(args);
 	const maxTokens = Number.parseInt(text("MaxTokens"), 10);
 	return {
@@ -227,10 +254,11 @@ export function resolveConfig(args) {
 		maxTokens: maxTokens > 0 ? maxTokens : undefined,
 		timeout: Math.min(TIMEOUT.max, Math.max(TIMEOUT.min, Number.parseInt(text("Timeout"), 10) || TIMEOUT.default)),
 		policy: text("Policy") || undefined,
-		system: text("SystemPrompt") || defaultSystemPrompt(image?.ok === true),
+		system: text("SystemPrompt") || defaultSystemPrompt(image?.ok === true, tavily?.ok === true),
 		composePrompt: text("ComposePrompt") || DEFAULT_COMPOSE_PROMPT,
 		visionPrompt: text("VisionPrompt") || DEFAULT_VISION_PROMPT,
 		image,
+		tavily,
 		accountText: text("AccountText") || DEFAULT_ACCOUNT_TEXT,
 	};
 }
