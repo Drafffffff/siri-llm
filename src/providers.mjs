@@ -1,16 +1,20 @@
 import { customProviderId, parseProviderId } from "./custom.mjs";
+import { GEMINI_ROOT } from "./urls.mjs";
 
 /** DeepSeek 的联网搜索和读链接：由服务商自己执行，请求里只要声明（见 docs/DEVELOPMENT.md） */
 export const DEEPSEEK_WEB_TOOLS = [{ type: "deepseek_web_search" }, { type: "deepseek_read_url" }];
-/** OpenAI Responses 的原生联网搜索工具 */
+/** OpenAI / Grok Responses 的原生联网搜索工具 */
 export const RESPONSES_WEB_TOOLS = [{ type: "web_search" }];
+/** Gemini 原生 :generateContent 的 Google 搜索工具 */
+export const GEMINI_WEB_TOOLS = [{ google_search: {} }];
 /** Anthropic Messages 的原生联网搜索工具（部分兼容中转也可为 Gemini 映射 Google Search） */
 export const ANTHROPIC_WEB_TOOLS = [{ type: "web_search_20250305", name: "web_search", max_uses: 5 }];
 
 /**
  * 解析当前配置对应的服务端联网搜索工具。
  * - DeepSeek：仅 deepseek-flash 支持，且不能与客户端工具混用（exclusive: true）
- * - Responses 格式：原生 web_search，可与画图工具共存
+ * - Responses 格式（内置 OpenAI / Grok 及中转/自定义）：原生 web_search，可与画图工具共存
+ * - Gemini 原生格式：原生 google_search，不能与函数工具混用（exclusive: true）
  * - Claude（anthropic）格式：原生 web_search_20250305；Claude 模型可与画图共存，Gemini 模型走中转 Google Search 时不能混客户端工具（exclusive: true）
  * @param {{provider:string,format:string,model:string}} cfg 基础配置
  * @returns {{tools:object[],exclusive:boolean}|null} 服务端工具及是否与客户端工具互斥；不支持时返回 null
@@ -18,6 +22,7 @@ export const ANTHROPIC_WEB_TOOLS = [{ type: "web_search_20250305", name: "web_se
 export function resolveServerTools({ provider, format, model }) {
 	if (provider === "deepseek") return /^deepseek-flash$/i.test(model) ? { tools: DEEPSEEK_WEB_TOOLS, exclusive: true } : null;
 	if (format === "responses") return { tools: RESPONSES_WEB_TOOLS, exclusive: false };
+	if (format === "gemini") return { tools: GEMINI_WEB_TOOLS, exclusive: true };
 	if (format === "anthropic") return { tools: ANTHROPIC_WEB_TOOLS, exclusive: /gemini/i.test(model) };
 	return null;
 }
@@ -44,39 +49,38 @@ export const PROVIDERS = {
 	grok: {
 		label: "Grok",
 		arg: "Grok",
-		format: "openai",
+		format: "responses",
 		baseURL: "https://api.x.ai/v1",
 		model: "grok-4.7",
 		vision: true,
-		// 默认强度 high 很慢（官方示例 15 到 47 秒，low 只要 2 到 9 秒）；grok-4.3 到 4.7 都认 reasoning_effort
-		body: model => (/^grok-4\.[3-7]$/i.test(model) ? { reasoning_effort: "low" } : {}),
+		// 默认强度 high 很慢（官方示例 15 到 47 秒，low 只要 2 到 9 秒）；Responses API 用嵌套对象 reasoning.effort
+		body: model => (/^grok-4\.[3-7]$/i.test(model) ? { reasoning: { effort: "low" } } : {}),
 		site: "https://grok.com",
-		// max_tokens 已弃用；max_completion_tokens 只限可见的回答，不把推理算进去
-		maxTokensField: "max_completion_tokens",
 		image: { model: "grok-imagine-image-2.0" },
 	},
 	claude: { label: "Claude", arg: "Claude", format: "anthropic", baseURL: "https://api.anthropic.com/v1", model: "claude-sonnet-5-5", vision: true, site: "https://claude.ai" },
 	openai: {
 		label: "ChatGPT",
 		arg: "OpenAI",
-		format: "openai",
+		format: "responses",
 		baseURL: "https://api.openai.com/v1",
 		model: "gpt-6-luna",
 		vision: true,
-		// Chat Completions 里 GPT-6 系列只有 reasoning_effort 为 none 才能带工具（画图要用）；gpt-6.2-sol 等拒收 none，所以只给 luna 带
-		body: model => (/^gpt-6-luna$/i.test(model) ? { reasoning_effort: "none" } : {}),
+		// 官方默认 medium 在非流式下偏慢，降到 low；要更深的推理在「思考强度」里选档位
+		body: model => (/^gpt-6-luna$/i.test(model) ? { reasoning: { effort: "low" } } : {}),
 		site: "https://chatgpt.com",
-		maxTokensField: "max_completion_tokens",
 		// gpt-image 系列默认返回很大的 PNG，改成 JPEG 才放得进 Surge 的本地存储
 		image: { model: "gpt-image-2.6-flare", body: model => (model.startsWith("gpt-image") ? { output_format: "jpeg" } : {}) },
 	},
 	gemini: {
 		label: "Gemini",
 		arg: "Gemini",
-		format: "openai",
-		baseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
+		format: "gemini",
+		baseURL: GEMINI_ROOT,
 		model: "gemini-3.5-flash-lite",
 		vision: true,
+		// Gemini 3 / 4 非 lite 型号默认思考强度为 medium / high，非流式下易触发 Siri 与视觉智能超时；flash-lite 默认 minimal 不改
+		body: model => (/^(?:models\/)?gemini-[34](?:\.\d+)?-(?!.*(?:lite|image|tts|live))/i.test(model) ? { generationConfig: { thinkingConfig: { thinkingLevel: "LOW" } } } : {}),
 		site: "https://gemini.google.com",
 		image: { model: "gemini-nano-banana-3" },
 	},

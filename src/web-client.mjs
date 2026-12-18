@@ -35,7 +35,7 @@ export function client(boot) {
 	let saving = false;
 	let toastTimer = 0;
 	/** 只属于界面的临时状态 */
-	const ui = { page: "overview", open: {}, promptMode: {}, testText: "", testResult: null, testBusy: false, drawText: "", drawResult: null, drawBusy: false, tavilyResult: null, tavilyBusy: false, balanceBusy: false, sheet: null };
+	const ui = { page: "overview", open: {}, promptMode: {}, modelMeta: { chat: null, image: null }, testText: "", testResult: null, testBusy: false, drawText: "", drawResult: null, drawBusy: false, tavilyResult: null, tavilyBusy: false, balanceBusy: false, sheet: null };
 
 	/** 要当成元素属性（而不是网页标签属性）来设置的几项，它们的当前值和用户的操作有关 */
 	const LIVE = new Set(["value", "disabled", "selected"]);
@@ -148,6 +148,7 @@ export function client(boot) {
 	const imageProvider = () => providers(val).find(item => item.id === val("ImageProvider")) || null;
 	const keyName = item => item.arg + "Key";
 	const modelName = item => item.arg + "Model";
+	const imageModel = item => val("ImageModel").trim() || item.image.model || "";
 	/** 密钥可以不填：自己搭的中转、自定义服务商 */
 	const keyOptional = item => item.relay || item.custom;
 	const seconds = ms => (ms / 1000).toFixed(1) + " 秒";
@@ -430,6 +431,73 @@ export function client(boot) {
 
 	const ADD = "__add__";
 	const MODEL_HINT = "";
+	const THINKING_LABEL = {
+		off: "关闭 (off)",
+		none: "关闭 (none)",
+		between_tools: "仅工具间 (between_tools)",
+		minimal: "极低 (minimal)",
+		low: "低 (low)",
+		medium: "中 (medium)",
+		high: "高 (high)",
+		xhigh: "极高 (xhigh)",
+		max: "最高 (max)",
+	};
+
+	/** 模型能力来自当前服务商的接口，不能沿用其他服务商或中转地址的结果。 */
+	const modelMetaKey = target => {
+		const item = target === "image" ? imageProvider() : provider();
+		const url = item?.relay ? val("RelayURL") : item?.custom ? val(fieldName(item.cid, "URL")) : "";
+		const format = target === "chat" ? (item?.relay ? val("RelayFormat") : item?.format) : "";
+		return JSON.stringify([item?.id, url, format]);
+	};
+
+	/** 按「接口返回的实时能力 → 官方依据表 → 手填输入框」决定当前模型的思考强度控件 */
+	const resolveThinkingSpec = (target, model) => {
+		const raw = String(model || "").trim();
+		const cached = ui.modelMeta[target];
+		const meta = cached?.key === modelMetaKey(target) ? cached.meta : {};
+		const apiMeta = raw ? meta[raw] || meta[raw.replace(/^models\//i, "")] : null;
+		if (apiMeta?.levels?.length) return { kind: "select", levels: apiMeta.levels, note: "可选档位来自服务商接口。" };
+		if (apiMeta?.thinking === false) return { kind: "none", note: "接口返回该模型不支持思考" };
+		const norm = raw.replace(/^models\//i, "").replace(/^[a-z0-9._-]+\//i, "");
+		if (norm) {
+			for (const entry of view.thinkingCatalog || []) {
+				if (entry.scope && entry.scope !== target) continue;
+				if (!new RegExp(entry.match, "i").test(norm)) continue;
+				if (entry.fixed || entry.unsupported) return { kind: "none", note: entry.note || (entry.fixed ? "固定为 " + entry.fixed : "不支持思考强度") };
+				if (entry.levels?.length) return { kind: "select", levels: entry.levels, default: entry.default, preset: entry.preset, note: entry.note || "" };
+			}
+		}
+		return { kind: "input", note: "未查到该模型的思考档位，可手动填写（留空自动）。" };
+	};
+
+	/** 保存或测试时按最终绘图模型过滤思考强度，避免编辑中途丢失旧值。空值也能盖住覆写参数。 */
+	const draftWithImageThinking = () => {
+		const item = imageProvider();
+		if (item?.image && val("ImageThinkingLevel") && resolveThinkingSpec("image", imageModel(item)).kind === "none") return { ...draft, ImageThinkingLevel: "" };
+		return draft;
+	};
+
+	/** 思考强度行（包在独立 slot 里，手改模型名时原地切换下拉/输入框，不打断模型输入框焦点） */
+	const thinkingSlotRow = (target, settingName, getModel) => {
+		const slot = h("div", { class: "slot" });
+		const render = () => {
+			const spec = resolveThinkingSpec(target, getModel());
+			if (spec.kind === "none") {
+				slot.replaceChildren(row(label("思考强度"), h("span", { class: "value" }, spec.note)));
+				return;
+			}
+			if (spec.kind === "input") {
+				slot.replaceChildren(textRow({ title: "思考强度", name: settingName, placeholder: "自动（可手填如 low / medium / high）" }));
+				return;
+			}
+			const autoLabel = spec.preset ? "自动（推荐：" + spec.preset + "）" : spec.default ? "自动（默认：" + spec.default + "）" : "自动";
+			const options = [{ value: "", label: autoLabel }, ...spec.levels.map(level => ({ value: level, label: THINKING_LABEL[level] || level }))];
+			slot.replaceChildren(selectRow({ title: "思考强度", name: settingName, options, after: render }));
+		};
+		render();
+		return { slot, refresh: render };
+	};
 
 	/** 下拉框里要有的选项：内置的和自定义的；当前值指着一份已经删掉的自定义服务商时，补一项「已删除」，免得显示成一串编号 */
 	const providerOptions = (name, first) => {
@@ -472,12 +540,22 @@ export function client(boot) {
 			shown.textContent = text.trim() || "未命名服务商";
 			entry.textContent = text.trim() || "未命名服务商";
 		};
+		const thinking = thinkingSlotRow("chat", "ThinkingLevel", () => val(field("Model")));
 		const rows = [
 			picker,
 			textRow({ title: "名称", name: field("Name"), placeholder: "给它起个名字", onedit: rename }),
 			selectRow({ title: "接口格式", name: field("Format"), options: view.formats.map(entry => ({ value: entry.id, label: entry.label })), fallback: "openai", after: () => renderOne("model") }),
-			textRow({ title: "地址", name: field("URL"), placeholder: info.urlPlaceholder }),
-			textRow({ title: info.modelTitle, name: field("Model"), placeholder: "必填", after: item.format === "azure" ? null : linkButton("选择", () => pickModel("chat")) }),
+			textRow({
+				title: "地址",
+				name: field("URL"),
+				placeholder: info.urlPlaceholder,
+				onedit: () => {
+					thinking.refresh();
+					if (item.image && imageProvider()?.id === item.id) renderOne("image");
+				},
+			}),
+			textRow({ title: info.modelTitle, name: field("Model"), placeholder: "必填", after: item.format === "azure" ? null : linkButton("选择", () => pickModel("chat")), onedit: thinking.refresh }),
+			thinking.slot,
 			secretRow("密钥", item),
 			clearKeyRow(item, "model"),
 			h(
@@ -540,8 +618,20 @@ export function client(boot) {
 		if (item.custom) return customCard(item);
 		const rows = [providerRow()];
 		if (item.missing) return group("对话模型", rows, "这个服务商已经删除了，请重新选一家。", MODEL_HINT);
+		const chatModel = () => val(modelName(item)).trim() || item.model || "";
+		const thinking = thinkingSlotRow("chat", "ThinkingLevel", chatModel);
 		if (item.relay) {
-			rows.push(textRow({ title: "地址", name: "RelayURL", placeholder: "https://example.com/v1" }));
+			rows.push(
+				textRow({
+					title: "地址",
+					name: "RelayURL",
+					placeholder: "https://example.com/v1",
+					onedit: () => {
+						thinking.refresh();
+						if (item.image && imageProvider()?.id === item.id) renderOne("image");
+					},
+				}),
+			);
 			rows.push(
 				row(
 					label("接口格式"),
@@ -560,9 +650,12 @@ export function client(boot) {
 				),
 			);
 		}
-		rows.push(textRow({ title: "模型", name: modelName(item), placeholder: item.model || "必填", after: linkButton("选择", () => pickModel("chat")) }));
+		rows.push(textRow({ title: "模型", name: modelName(item), placeholder: item.model || "必填", after: linkButton("选择", () => pickModel("chat")), onedit: thinking.refresh }));
+		rows.push(thinking.slot);
 		rows.push(secretRow("密钥", item), clearKeyRow(item, "model"));
-		return group("对话模型", rows, item.relay ? "自己搭的中转不需要密钥时，密钥可以留空。\n地址写到 /v1 为止，只写域名会自动补上 /v1。" : "密钥在服务商的开发者平台创建。\n网页版订阅的登录用不了。", MODEL_HINT);
+		const thinkingNote = resolveThinkingSpec("chat", chatModel()).note;
+		const baseNote = item.relay ? "自己搭的中转不需要密钥时，密钥可以留空。\n地址写到 /v1 为止，只写域名会自动补上 /v1。" : "密钥在服务商的开发者平台创建。\n网页版订阅的登录用不了。";
+		return group("对话模型", rows, thinkingNote ? thinkingNote + "\n" + baseNote : baseNote, MODEL_HINT);
 	};
 
 	const testCard = () =>
@@ -581,7 +674,10 @@ export function client(boot) {
 		const chat = provider();
 		const rows = [selectRow({ title: "服务商", name: "ImageProvider", options: providerOptions("ImageProvider", [{ value: "", label: "不画图" }]), after: renderPage })];
 		if (item) {
-			rows.push(textRow({ title: "模型", name: "ImageModel", placeholder: item.image.model || "必填", after: linkButton("选择", () => pickModel("image")) }));
+			const imgModel = () => imageModel(item);
+			const thinking = thinkingSlotRow("image", "ImageThinkingLevel", imgModel);
+			rows.push(textRow({ title: "模型", name: "ImageModel", placeholder: item.image.model || "必填", after: linkButton("选择", () => pickModel("image")), onedit: thinking.refresh }));
+			rows.push(thinking.slot);
 			if (item.id !== chat.id) rows.push(secretRow("密钥", item), clearKeyRow(item, "image"));
 			rows.push(areaRow({ value: ui.drawText, placeholder: "画什么，不填就画一只小企鹅", rows: 2, oninput: event => (ui.drawText = event.target.value) }));
 			rows.push(actionRow(button({ text: "画一张试试", primary: true, busy: ui.drawBusy, onclick: runDraw })));
@@ -593,7 +689,7 @@ export function client(boot) {
 			}
 		}
 		const same = item && item.id === chat.id ? "和对话用的是同一把密钥。\n" : "";
-		const searching = item && searchExclusiveOn() ? "联网搜索打开着，这时不能画图。\n" : "";
+		const searching = item && searchExclusiveOn() ? "联网搜索打开着：画图或改图时自动切到画图，其余问题照常联网。\n" : "";
 		return group("绘图", rows, item ? searching + same + "对话模型需要支持工具调用，才能自己决定要不要画图。\n图片要小于 9 MB。" : "选一家，就能让 Siri 画图。\n画图和对话用同一家的密钥。");
 	};
 
@@ -603,17 +699,17 @@ export function client(boot) {
 	const chatFormat = () => {
 		const item = provider();
 		if (item.relay) return val("RelayFormat") || "openai";
-		if (item.custom) return item.format || "openai";
-		return item.id === "claude" ? "anthropic" : "openai";
+		return item.format || "openai";
 	};
 
-	/** 当前对话服务商能否开启联网搜索：支持 Responses、Claude 格式以及 DeepSeek；exclusive 表示与画图互斥 */
+	/** 当前对话服务商能否开启联网搜索：支持 Responses、Gemini 原生、Claude 格式以及 DeepSeek；exclusive 表示与画图互斥 */
 	const searchCapability = () => {
 		const item = provider();
 		const format = chatFormat();
 		const model = val(modelName(item)) || item.model || "";
 		if (item.id === "deepseek") return { hint: "只有 deepseek-flash 支持", exclusive: true };
-		if (format === "responses") return { hint: "使用 Responses 原生 web_search", exclusive: false };
+		if (format === "gemini") return { hint: "使用 Gemini 原生 Google 搜索", exclusive: true };
+		if (format === "responses") return { hint: item.id === "grok" ? "使用 Grok 原生 web_search" : "使用 Responses 原生 web_search", exclusive: false };
 		if (format === "anthropic") {
 			const isGemini = /gemini/i.test(model);
 			return { hint: isGemini ? "经 Claude 接口触发 Google 搜索" : "使用 Claude 原生 web_search", exclusive: isGemini };
@@ -648,8 +744,8 @@ export function client(boot) {
 			h(
 				"div",
 				{ class: "explain" },
-				h("p", { class: "summary" }, "回答前先上网搜索，回答里附上来源卡片。"),
-				h("p", { class: "state" + (on ? " active" : "") }, override ? "打开：当前已启用 Tavily，将优先使用 Tavily 搜索。" : cap.exclusive ? "打开：这时 Siri 不能画图。" : "打开：可与画图同时使用。"),
+				h("p", { class: "summary" }, "Siri 对话和视觉智能在回答前先上网搜索，回答里附上来源卡片。"),
+				h("p", { class: "state" + (on ? " active" : "") }, override ? "打开：当前已启用 Tavily，将优先使用 Tavily 搜索。" : cap.exclusive ? "打开：与画图自动切换（画图或改图时暂停联网）。" : "打开：可与画图同时使用。"),
 				h("p", { class: "state" + (on ? "" : " active") }, "关闭：只用模型自己的知识回答。"),
 			),
 		);
@@ -1009,7 +1105,9 @@ export function client(boot) {
 	async function save() {
 		saving = true;
 		syncBar();
-		const result = await api("save", { set: draft });
+		// 只在用户改了绘图模型、服务商或强度时，才把清理的空值保存到面板设置。
+		const imageChanged = ["ImageProvider", "ImageModel", "ImageThinkingLevel"].some(name => Object.hasOwn(draft, name));
+		const result = await api("save", { set: imageChanged ? draftWithImageThinking() : draft });
 		saving = false;
 		if (!result.ok) {
 			syncBar();
@@ -1077,7 +1175,7 @@ export function client(boot) {
 		ui.drawBusy = true;
 		ui.drawResult = null;
 		renderOne("image");
-		ui.drawResult = await api("draw", { values: draft, prompt: ui.drawText });
+		ui.drawResult = await api("draw", { values: draftWithImageThinking(), prompt: ui.drawText });
 		ui.drawBusy = false;
 		renderOne("image");
 	}
@@ -1143,6 +1241,7 @@ export function client(boot) {
 	 */
 	async function pickModel(target) {
 		const name = target === "image" ? "ImageModel" : modelName(provider());
+		const key = modelMetaKey(target);
 		const sheet = { target, query: "", models: [], hidden: [], showAll: false };
 		ui.sheet = sheet;
 		const items = h("div", { class: "list boxed" });
@@ -1210,6 +1309,8 @@ export function client(boot) {
 		}
 		sheet.models = result.models;
 		sheet.hidden = result.hidden || [];
+		ui.modelMeta[target] = { key, meta: result.meta || {} };
+		renderOne(target === "image" ? "image" : "model");
 		body.replaceChildren(search, items);
 		fill();
 	}

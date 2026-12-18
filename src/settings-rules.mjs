@@ -67,6 +67,16 @@ const integer = (label, min, max) => raw => {
 	return number >= min && number <= max ? ok(String(number)) : fail(`${label}要填 ${min} 到 ${max} 之间的整数，或者留空。`);
 };
 
+/**
+ * 思考强度：留空表示自动；填了必须是简短的 ASCII 档位或数字（如 minimal / low / medium / high / xhigh / max / none / 0 / 2048）。
+ * @param {string} label 这一项叫什么
+ * @returns {(raw: string) => {value:string}|{error:string}} 规则
+ */
+const thinkingLevel = label => raw => {
+	const line = singleLine(raw, label, 40);
+	return line.error || /^[A-Za-z0-9_.-]*$/.test(line.value) ? line : fail(`${label}只能填英文字母、数字、下划线或短横线。`);
+};
+
 const ON = ["1", "true", "on", "yes", "开", "打开", "开启", "启用"];
 const OFF = ["0", "false", "off", "no", "关", "关闭", "禁用"];
 
@@ -116,6 +126,8 @@ const RULES = {
 		return unique.length > MAX_CUSTOM ? fail(`最多添加 ${MAX_CUSTOM} 个自定义服务商。`) : ok(unique.join(","));
 	},
 	ImageModel: model("绘图的模型名称"),
+	ThinkingLevel: thinkingLevel("对话思考强度"),
+	ImageThinkingLevel: thinkingLevel("绘图思考强度"),
 	SystemPrompt: raw => {
 		const value = raw
 			.replace(/\r\n?/g, "\n")

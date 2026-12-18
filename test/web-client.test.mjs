@@ -303,7 +303,7 @@ test("余额：DeepSeek 打开页面就自动查一次，点「刷新」再查�
 
 test("对话模型：中转多出「地址」「接口格式」；换服务商后这些行消失，模型栏换成那一家的默认模型；这时有 1 项未保存", async () => {
 	const panel = await openPanel({ args: { ...RELAY, RelayKey: "k" } });
-	assert.deepEqual(panel.labels("对话模型"), ["服务商", "地址", "接口格式", "模型", "密钥"]);
+	assert.deepEqual(panel.labels("对话模型"), ["服务商", "地址", "接口格式", "模型", "思考强度", "密钥"]);
 	assert.equal(panel.input("对话模型", "地址").value, "http://127.0.0.1:1/v1");
 	assert.equal(panel.input("对话模型", "模型").value, "m1");
 	assert.equal(panel.input("对话模型", "模型").attrs.placeholder, "必填");
@@ -316,7 +316,7 @@ test("对话模型：中转多出「地址」「接口格式」；换服务商�
 	assert.equal(panel.barShown(), false, "改回原值，不再算修改");
 
 	panel.choose(panel.select("对话模型", "服务商"), "grok");
-	assert.deepEqual(panel.labels("对话模型"), ["服务商", "模型", "密钥"]);
+	assert.deepEqual(panel.labels("对话模型"), ["服务商", "模型", "思考强度", "密钥"]);
 	assert.equal(panel.input("对话模型", "模型").value, "grok-4.7");
 	assert.equal(panel.input("对话模型", "密钥").attrs.placeholder, "必填");
 	assert.equal(panel.barShown(), true);
@@ -329,7 +329,7 @@ test("对话模型：中转多出「地址」「接口格式」；换服务商�
 	// 换回去，草稿就空了
 	panel.choose(panel.select("对话模型", "服务商"), "relay");
 	assert.equal(panel.barShown(), false);
-	assert.deepEqual(panel.labels("对话模型"), ["服务商", "地址", "接口格式", "模型", "密钥"]);
+	assert.deepEqual(panel.labels("对话模型"), ["服务商", "地址", "接口格式", "模型", "思考强度", "密钥"]);
 });
 
 test("编辑和保存：只把改过的项交给保存；改回原值就不算修改；保存后栏收起、顶部和右上角刷新、提示「已保存」", async () => {
@@ -546,12 +546,12 @@ test("绘图：没选服务商时只有一行；选了才出现模型、测试�
 	);
 
 	panel.choose(panel.select("绘图", "服务商"), "relay");
-	assert.deepEqual(panel.labels("绘图"), ["服务商", "模型"]);
+	assert.deepEqual(panel.labels("绘图"), ["服务商", "模型", "思考强度"]);
 	assert.match(panel.section("绘图").querySelector(".foot").textContent, /和对话用的是同一把密钥/);
 	assert.equal(panel.hasButton("画一张试试"), true);
 
 	panel.choose(panel.select("绘图", "服务商"), "grok");
-	assert.deepEqual(panel.labels("绘图"), ["服务商", "模型", "密钥"]);
+	assert.deepEqual(panel.labels("绘图"), ["服务商", "模型", "思考强度", "密钥"]);
 	assert.equal(panel.input("绘图", "模型").attrs.placeholder, "grok-imagine-image-2.0");
 	assert.equal(panel.input("绘图", "密钥").attrs.placeholder, "已填写 xai-…ijkl");
 	assert.ok(!panel.section("绘图").querySelector(".foot").textContent.includes("同一把密钥"));
@@ -788,10 +788,10 @@ test("接管：点开关只改草稿（栏里多一项）；再点回去就不�
 	assert.deepEqual(panel.pill(), { text: "部分已关闭", tone: "warn" });
 });
 
-test("联网搜索：只有对话用 DeepSeek 时才有这张卡片；点开关只改草稿，保存后写进设置；打开后绘图卡片提示这时不能画图", async () => {
-	const grok = await openPanel({ args: GROK });
-	grok.go("模型");
-	assert.ok(!grok.titles().includes("联网搜索"), "别家服务商没有联网搜索");
+test("联网搜索：支持的内置服务商显示这张卡片；点开关只改草稿，保存后写进设置；互斥服务商打开后绘图卡片提示自动切换", async () => {
+	const relayPanel = await openPanel({ args: { Provider: "relay", RelayURL: "https://example.com/v1", RelayModel: "m1", RelayFormat: "openai" } });
+	relayPanel.go("模型");
+	assert.ok(!relayPanel.titles().includes("联网搜索"), "OpenAI Chat 格式中转没有联网搜索");
 
 	const panel = await openPanel({ args: { Provider: "deepseek", DeepSeekKey: "sk-ds-1234567890abcdef", ImageProvider: "grok", GrokKey: "xai-abcdefghijkl" } });
 	assert.equal(panel.isOn("联网搜索"), false, "默认关着");
@@ -802,8 +802,8 @@ test("联网搜索：只有对话用 DeepSeek 时才有这张卡片；点开关�
 	const calls = panel.calls.length;
 	panel.toggle("联网搜索");
 	assert.equal(panel.isOn("联网搜索"), true);
-	assert.deepEqual(panel.activeNote("联网搜索"), ["打开：这时 Siri 不能画图。"]);
-	assert.match(panel.section("绘图").querySelector(".foot").textContent, /联网搜索打开着，这时不能画图/);
+	assert.deepEqual(panel.activeNote("联网搜索"), ["打开：与画图自动切换（画图或改图时暂停联网）。"]);
+	assert.match(panel.section("绘图").querySelector(".foot").textContent, /联网搜索打开着：画图或改图时自动切到画图/);
 	assert.equal(panel.barCount(), "1 项未保存");
 	assert.equal(panel.calls.length, calls, "点开关不发请求");
 	panel.toggle("联网搜索");
@@ -816,12 +816,12 @@ test("联网搜索：只有对话用 DeepSeek 时才有这张卡片；点开关�
 	assert.deepEqual(readSettings(), { WebSearch: "1" });
 	assert.equal(panel.isOn("联网搜索"), true);
 
-	panel.choose(panel.select("对话模型", "服务商"), "grok");
-	assert.ok(!panel.titles().includes("联网搜索"), "换成别家，这张卡片就没了");
-	assert.ok(!panel.section("绘图").querySelector(".foot").textContent.includes("联网搜索"), "别家服务商用不了联网搜索，不提它");
+	panel.choose(panel.select("对话模型", "服务商"), "relay");
+	assert.ok(!panel.titles().includes("联网搜索"), "换成 OpenAI Chat 中转，这张卡片就没了");
+	assert.ok(!panel.section("绘图").querySelector(".foot").textContent.includes("联网搜索"), "该服务商用不了联网搜索，不提它");
 });
 
-test("联网搜索：中转切到 Responses / Claude 时显示卡片，Responses 可与画图共存、Claude 格式下的 Gemini 与画图互斥", async () => {
+test("联网搜索：中转切到 Responses / Claude 时显示卡片，Responses 可与画图共存、Claude 格式下的 Gemini 与画图自动切换", async () => {
 	const panel = await openPanel({ args: { Provider: "relay", RelayURL: "https://example.com/v1", RelayModel: "gpt-6.2-sol", RelayFormat: "openai", ImageProvider: "relay", ImageModel: "gpt-image-2" } });
 	panel.go("模型");
 	assert.ok(!panel.titles().includes("联网搜索"), "OpenAI Chat 格式不显示联网搜索");
@@ -830,13 +830,13 @@ test("联网搜索：中转切到 Responses / Claude 时显示卡片，Responses
 	assert.ok(panel.titles().includes("联网搜索"), "切到 Responses 显示联网搜索");
 	panel.toggle("联网搜索");
 	assert.deepEqual(panel.activeNote("联网搜索"), ["打开：可与画图同时使用。"]);
-	assert.ok(!panel.section("绘图").querySelector(".foot").textContent.includes("这时不能画图"), "Responses 联网与画图可共存");
+	assert.ok(!panel.section("绘图").querySelector(".foot").textContent.includes("自动切到画图"), "Responses 联网与画图可共存");
 
 	panel.button("Claude").click();
 	panel.type(panel.input("对话模型", "模型"), "gemini-4-hydrogen-high");
 	panel.go("模型");
-	assert.deepEqual(panel.activeNote("联网搜索"), ["打开：这时 Siri 不能画图。"]);
-	assert.match(panel.section("绘图").querySelector(".foot").textContent, /联网搜索打开着，这时不能画图/);
+	assert.deepEqual(panel.activeNote("联网搜索"), ["打开：与画图自动切换（画图或改图时暂停联网）。"]);
+	assert.match(panel.section("绘图").querySelector(".foot").textContent, /联网搜索打开着：画图或改图时自动切到画图/);
 });
 
 // ---------- 设置页 ----------
@@ -938,7 +938,7 @@ test("换页：草稿不会丢，标题和高亮的标签跟着变；只画当�
 	panel.go("模型");
 	assert.equal(panel.page(), "模型");
 	assert.equal(panel.app.querySelector("h1").textContent, "模型");
-	assert.deepEqual(panel.titles(), ["对话模型", "Tavily 搜索", "测试连接", "绘图"]);
+	assert.deepEqual(panel.titles(), ["对话模型", "联网搜索", "Tavily 搜索", "测试连接", "绘图"]);
 	assert.equal(panel.barCount(), "1 项未保存", "草稿还在");
 	assert.equal(panel.tabNames().length, 5);
 

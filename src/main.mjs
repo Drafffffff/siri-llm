@@ -1,10 +1,11 @@
 import { secondsLeft } from "./budget.mjs";
 import { BLANK_REFINEMENTS, composeSystem, splitCompose } from "./compose.mjs";
-import { resolveConfig } from "./config.mjs";
+import { CHAT_IMAGE_LIMITS, EDIT_IMAGE_LIMITS, compressImages, compressMessages } from "./compress.mjs";
+import { defaultSystemPrompt, resolveConfig } from "./config.mjs";
 import { FEATURE_NAMES, identifyFeature, isEnabled } from "./features.mjs";
 import { headerOf } from "./headers.mjs";
 import { IMAGE_TOOL, canEditImages, generateImage, publishImage, sourceImages } from "./image.mjs";
-import { UpstreamError, callModel, describeReplyMeta, imageRejected, mergeAnnotations, toolsRejected } from "./llm.mjs";
+import { UpstreamError, callModel, describeReplyMeta, imageRejected, isProxyFailure, mergeAnnotations, toolsRejected } from "./llm.mjs";
 import { complete, log, setLogLevel } from "./log.mjs";
 import { notify } from "./notify.mjs";
 import { APP, FIX_HINT, PARAMS } from "./platform.mjs";
@@ -91,6 +92,9 @@ const lines = (...parts) => parts.filter(Boolean).join("\n");
 const failure = (cfg, reason, hint = "") => ({ ok: false, kind: "text", text: lines("请求失败", `服务商：${cfg.label} · ${cfg.model}`, `原因：${reason}`, hint), error: reason });
 /** 服务商说图片有问题时，提醒用户这个模型可能不能识图 */
 const imageHint = error => (imageRejected(error) ? "提示：这个模型可能不能识图，请换一个能识图的模型。" : "");
+/** iOS CFNetwork 310（HTTPS 代理连接失败）时给出可操作的中文排查提示 */
+const proxyHint = error => (isProxyFailure(error) ? "提示：代理连接失败（CFNetwork 310）。请清空设置面板中的 Policy，确认节点为美/日/新/台等稳定线路，并检查小火箭已开启 HTTPS 解密与 HTTP/2 MITM。" : "");
+const errorHint = error => lines(imageHint(error), proxyHint(error));
 /** 日志里怎么称呼这一类请求 */
 const ACTION = { chat: "对话", compose: "创作", vision: "视觉" };
 
@@ -138,12 +142,11 @@ function readRequest(raw, headers) {
  * @param {{toolChoice?:"none"|"auto",allowStrip?:boolean}} [options] toolChoice 用于收口禁调工具；allowStrip 为 false 时保留 tools
  * @returns {Promise<{text:string,toolCalls:object[],annotations?:object[]}>} 模型的回答
  */
-async function askModel(cfg, input, tools, left, { toolChoice, allowStrip = true } = {}) {
-	const { serverTools } = cfg;
+async function askModel(cfg, input, { tools, serverTools, system, toolChoice, allowStrip = true } = {}, left) {
 	const steps = [];
 	if (toolChoice) {
-		steps.push({ tools, toolChoice });
-		steps.push({ tools });
+		steps.push({ tools, serverTools, toolChoice });
+		steps.push({ tools, serverTools });
 	} else {
 		steps.push({ tools, serverTools });
 		if (allowStrip && tools && serverTools) steps.push({ tools });
@@ -151,7 +154,7 @@ async function askModel(cfg, input, tools, left, { toolChoice, allowStrip = true
 	}
 	for (const [index, step] of steps.entries()) {
 		try {
-			return await callModel(cfg, input, { ...step, timeout: left() });
+			return await callModel(cfg, input, { ...step, ...(system !== undefined && { system }), timeout: left() });
 		} catch (error) {
 			if (index === steps.length - 1 || !toolsRejected(error) || left() < MIN_SECONDS) throw error;
 			log.warn(step.toolChoice ? "上游不接受 tool_choice，去掉它重试" : steps[index + 1].tools ? "上游不接受联网搜索工具，这次不联网（画图照常）" : "模型或中转不支持工具调用，改用普通对话（不能画图，也不能联网搜索）");
@@ -171,18 +174,22 @@ async function askModel(cfg, input, tools, left, { toolChoice, allowStrip = true
 async function drawImage(cfg, messages, call, replyText, left) {
 	const prompt = String(call.arguments?.prompt ?? "").trim() || userText(messages);
 	const caption = String(call.arguments?.caption ?? "").trim() || replyText.trim() || prompt;
-	const fail = reason => ({ ok: false, kind: "image", text: lines("画图失败", `绘图：${cfg.image.label} · ${cfg.image.model}`, `原因：${reason}`), error: reason });
+	const fail = (reason, hint = "") => ({ ok: false, kind: "image", text: lines("画图失败", `绘图：${cfg.image.label} · ${cfg.image.model}`, `原因：${reason}`, hint), error: reason });
 	if (!prompt) return fail("模型没有给出画图的描述。");
 	if (left() < MIN_SECONDS) return fail(`等待时间不够了，请在${PARAMS}里把 Timeout 调大一些。`);
 	const hasLatestPhoto = Boolean(messages.at(-1)?.parts.some(part => part.type === "image"));
-	const useInput = call.arguments?.use_input_images === true || (call.arguments?.use_input_images !== false && hasLatestPhoto && canEditImages(cfg.image));
-	const images = useInput ? sourceImages(messages) : [];
+	const hasPrevGenerated = Boolean(messages.at(-2)?.role === "assistant" && messages.at(-2)?.parts.some(part => part.type === "image_ref"));
+	const useInput = call.arguments?.use_input_images === true || (call.arguments?.use_input_images !== false && (hasLatestPhoto || hasPrevGenerated) && canEditImages(cfg.image));
+	let images = useInput ? await compressImages(sourceImages(messages), EDIT_IMAGE_LIMITS) : [];
 	if (images.length) log.info(`改图：附带原图 ${images.length} 张`);
 	try {
-		const bytes = await generateImage(cfg.image, prompt, { timeout: left(), policy: cfg.policy, images });
+		// 发出请求后即释放本地引用，避免旧图 base64 与新图解码/落盘重叠占满代理扩展内存
+		const pending = generateImage(cfg.image, prompt, { timeout: left(), policy: cfg.policy, images });
+		images = null;
+		const bytes = await pending;
 		return { ok: true, kind: "image", text: caption, image: { ...publishImage(bytes), prompt } };
 	} catch (error) {
-		return fail(reasonOf(error));
+		return fail(reasonOf(error), proxyHint(error));
 	}
 }
 
@@ -194,7 +201,7 @@ async function drawImage(cfg, messages, call, replyText, left) {
  * @returns {Promise<{ok:boolean,kind:"text",text:string,refinements:string[],error?:string}>} 本次结果；失败时 text 是给用户看的说明
  */
 async function compose(cfg, messages, started) {
-	const input = cfg.vision ? messages : stripImages(messages);
+	const input = cfg.vision ? await compressMessages(messages, CHAT_IMAGE_LIMITS) : stripImages(messages);
 	try {
 		const reply = await callModel(cfg, input, { system: composeSystem(cfg.composePrompt), timeout: secondsLeft(started, cfg.timeout) });
 		const { body, refinements } = splitCompose(reply.text);
@@ -202,12 +209,12 @@ async function compose(cfg, messages, started) {
 		logEmptyReply("创作模型返回空文本", reply);
 		return { ...failure(cfg, "模型没有返回内容。"), refinements: BLANK_REFINEMENTS };
 	} catch (error) {
-		return { ...failure(cfg, reasonOf(error)), refinements: BLANK_REFINEMENTS };
+		return { ...failure(cfg, reasonOf(error), proxyHint(error)), refinements: BLANK_REFINEMENTS };
 	}
 }
 
 /**
- * 处理视觉智能（相机识图）：用户消息里只有一张照片。模型不能识图时直接说明、不去问模型；能识图就用视觉智能提示词，不带任何工具。
+ * 处理视觉智能（相机识图）：用户消息里只有一张照片。模型不能识图时直接说明、不去问模型；能识图就用视觉智能提示词，开启联网搜索时附带来源卡片（不画图）。
  * @param {object} cfg resolveConfig 的成功结果
  * @param {object[]} messages 内部消息
  * @param {number} started 开始时间（毫秒），用来算还剩多少时间
@@ -215,20 +222,35 @@ async function compose(cfg, messages, started) {
  */
 async function see(cfg, messages, started) {
 	if (!cfg.vision) return { ok: false, kind: "text", text: noVisionText(cfg), error: "当前模型不支持识图" };
+	const left = () => secondsLeft(started, cfg.timeout);
+	const input = await compressMessages(messages, CHAT_IMAGE_LIMITS);
 	try {
-		const reply = await callModel(cfg, messages, { system: cfg.visionPrompt, timeout: secondsLeft(started, cfg.timeout) });
+		const reply = await askModel(cfg, input, { serverTools: cfg.serverTools, system: cfg.visionPrompt }, left);
 		const text = reply.text.trim();
 		if (text) return { ok: true, kind: "text", text, ...(reply.annotations && { annotations: reply.annotations }) };
 		logEmptyReply("视觉模型返回空文本", reply);
 		return failure(cfg, "模型没有返回内容。");
 	} catch (error) {
-		return failure(cfg, reasonOf(error), imageHint(error));
+		return failure(cfg, reasonOf(error), errorHint(error));
 	}
 }
 
+/** 服务端联网工具与画图工具不能同请求共存时，由模型自主触发联网搜索的轻量路由工具 */
+const SEARCH_TOOL = {
+	name: "search_web",
+	description: "上网搜索最新或实时信息。当用户询问新闻、天气、日期事件、价格、汇率、赛事、近期动态，或任何超出你知识范围、需要联网核实的实时事实时调用，不要靠猜测回答。",
+	parameters: {
+		type: "object",
+		properties: { query: { type: "string", description: "用于联网搜索的关键词" } },
+		required: ["query"],
+	},
+};
+const PROMPT_SEARCH = "用户询问最新新闻、天气、价格、汇率、赛事等实时信息或不确定的事实时，调用 search_web 工具上网搜索。";
+
 /**
- * 处理一次问话：支持预算感知的多轮工具调用闭环（如 Tavily 搜索），同时保留画图工具拦截逻辑。
+ * 处理一次问话：支持预算感知的多轮工具调用闭环（如 Tavily 搜索），同时保留画图工具拦截与双工具路由逻辑。
  * - 默认最多执行 MAX_TOOL_ROUNDS（2）轮工具调用；若剩余时间不足则收口让模型直接答复。
+ * - 当原生服务端联网与画图互斥且未启用客户端搜索工具时，首轮提供 generate_image + search_web 由模型自主路由。
  * - 模型只调用画图工具时直接走 drawImage；若同轮同时调用了画图与其他工具，优先执行非画图工具并回传全部 tool_result，避免丢结果。
  * - 工具执行失败时把简洁错误作为 tool_result 回传给模型，让模型优雅降级回答。
  * - 若收口或工具后回传时模型返回空文本（或仍返回 toolCalls / 拒绝 tool_result 历史），自动去掉 tools 与 tool 历史，改用纯消息摘要收口重试 1 次；若仍为空且已拿到搜索资料，回退展示搜索要点。
@@ -240,11 +262,16 @@ async function see(cfg, messages, started) {
  */
 export async function converse(cfg, messages, started, { maxRounds = MAX_TOOL_ROUNDS, extraTools = [] } = {}) {
 	const left = () => secondsLeft(started, cfg.timeout);
-	const input = cfg.vision ? messages : stripImages(messages);
+	const input = cfg.vision ? await compressMessages(messages, CHAT_IMAGE_LIMITS) : stripImages(messages);
 	const fail = reason => failure(cfg, reason);
 	const registry = resolveTools(cfg, extraTools);
-	const toolSchemas = [...(cfg.image?.ok ? [IMAGE_TOOL] : []), ...registry.schemas];
+	const canDraw = cfg.image?.ok === true;
+	const split = Boolean(cfg.toolsExclusive && canDraw && cfg.serverTools && registry.schemas.length === 0);
+	const isDefaultDrawPrompt = cfg.system === defaultSystemPrompt(true, cfg.tavily?.ok === true);
+	const toolSchemas = [...(canDraw ? [IMAGE_TOOL] : []), ...(split ? [SEARCH_TOOL] : []), ...registry.schemas];
 	const activeTools = toolSchemas.length ? toolSchemas : undefined;
+	const roundServerTools = split ? undefined : cfg.serverTools;
+	const roundSystem = split && isDefaultDrawPrompt ? `${cfg.system}\n${PROMPT_SEARCH}` : undefined;
 
 	const conversation = [...input];
 	let annotations = [];
@@ -252,14 +279,25 @@ export async function converse(cfg, messages, started, { maxRounds = MAX_TOOL_RO
 	let usedTools = false;
 	let reply;
 	try {
-		reply = await askModel(cfg, conversation, activeTools, left);
+		reply = await askModel(cfg, conversation, { tools: activeTools, serverTools: roundServerTools, system: roundSystem }, left);
 	} catch (error) {
-		return failure(cfg, reasonOf(error), imageHint(error));
+		return failure(cfg, reasonOf(error), errorHint(error));
 	}
 	annotations = mergeAnnotations(annotations, reply.annotations);
 
 	for (let round = 0; reply.toolCalls.length > 0; round++) {
-		const imageCall = cfg.image?.ok ? reply.toolCalls.find(item => item.name === IMAGE_TOOL.name) : undefined;
+		if (split && reply.toolCalls.some(item => item.name === SEARCH_TOOL.name)) {
+			if (left() < MIN_SECONDS) return reply.text.trim() ? { ok: true, kind: "text", text: reply.text.trim(), ...(annotations.length && { annotations }) } : fail(`等待时间不够了，请在${PARAMS}里把 Timeout 调大一些。`);
+			log.info("联网意图：本次改用服务端联网搜索");
+			try {
+				reply = await askModel(cfg, input, { serverTools: cfg.serverTools, system: isDefaultDrawPrompt ? defaultSystemPrompt(false) : undefined }, left);
+			} catch (error) {
+				return failure(cfg, reasonOf(error), errorHint(error));
+			}
+			annotations = mergeAnnotations(annotations, reply.annotations);
+			break;
+		}
+		const imageCall = canDraw ? reply.toolCalls.find(item => item.name === IMAGE_TOOL.name) : undefined;
 		const otherCalls = reply.toolCalls.filter(item => item !== imageCall);
 
 		// 只调用了画图工具：保持原有直接画图逻辑
@@ -277,6 +315,7 @@ export async function converse(cfg, messages, started, { maxRounds = MAX_TOOL_RO
 					toolMessages.push({
 						role: "tool",
 						callId: call.id,
+						...(call.nativeId && { nativeCallId: call.nativeId }),
 						name: call.name,
 						content: "已优先执行其他工具；如需画图，请结合上述工具结果重新调用 generate_image。",
 						isError: false,
@@ -295,6 +334,7 @@ export async function converse(cfg, messages, started, { maxRounds = MAX_TOOL_RO
 					toolMessages.push({
 						role: "tool",
 						callId: call.id,
+						...(call.nativeId && { nativeCallId: call.nativeId }),
 						name: call.name,
 						content: res.content,
 						isError: res.isError,
@@ -315,7 +355,7 @@ export async function converse(cfg, messages, started, { maxRounds = MAX_TOOL_RO
 			log.info(round >= maxRounds ? `工具调用已达上限（${maxRounds} 轮），请模型直接收口回答` : `剩余时间不足（${left()} 秒），跳过工具执行直接收口回答`);
 			const notice = round >= maxRounds ? "工具调用轮次已达上限，请直接根据已有信息给出最终回答，不要再调用工具。" : "剩余时间不足，未能执行本次工具调用，请直接根据已有信息简洁回答。";
 			for (const call of reply.toolCalls) {
-				toolMessages.push({ role: "tool", callId: call.id, name: call.name, content: notice, isError: true });
+				toolMessages.push({ role: "tool", callId: call.id, ...(call.nativeId && { nativeCallId: call.nativeId }), name: call.name, content: notice, isError: true });
 			}
 		}
 
@@ -328,6 +368,7 @@ export async function converse(cfg, messages, started, { maxRounds = MAX_TOOL_RO
 			...(reply.thoughtSignature !== undefined && { thoughtSignature: reply.thoughtSignature }),
 			...(reply.thinkingBlocks?.length && { thinkingBlocks: reply.thinkingBlocks }),
 			...(reply.reasoningItems?.length && { reasoningItems: reply.reasoningItems }),
+			...(reply.geminiParts?.length && { geminiParts: reply.geminiParts }),
 		});
 		conversation.push(...toolMessages);
 
@@ -344,7 +385,7 @@ export async function converse(cfg, messages, started, { maxRounds = MAX_TOOL_RO
 
 		const wrapUp = !canRunTools || round + 1 >= maxRounds || left() < MIN_TOOL_SECONDS;
 		try {
-			reply = await askModel(cfg, conversation, activeTools, left, { toolChoice: wrapUp ? "none" : undefined, allowStrip: false });
+			reply = await askModel(cfg, conversation, { tools: activeTools, serverTools: roundServerTools, system: roundSystem, toolChoice: wrapUp ? "none" : undefined, allowStrip: false }, left);
 		} catch (error) {
 			const toolHistoryRejected = toolsRejected(error) || (error instanceof UpstreamError && [400, 422].includes(error.status));
 			if (toolHistoryRejected && left() >= MIN_SECONDS) {
@@ -357,12 +398,12 @@ export async function converse(cfg, messages, started, { maxRounds = MAX_TOOL_RO
 				log.warn(`工具后模型调用失败（${reasonOf(error)}），回退展示搜索要点`);
 				return { ok: true, kind: "text", text: fallbackText, ...(annotations.length && { annotations }) };
 			}
-			return failure(cfg, reasonOf(error), imageHint(error));
+			return failure(cfg, reasonOf(error), errorHint(error));
 		}
 		annotations = mergeAnnotations(annotations, reply.annotations);
 
 		if (wrapUp) {
-			const finalImage = cfg.image?.ok ? reply.toolCalls.find(item => item.name === IMAGE_TOOL.name) : undefined;
+			const finalImage = canDraw ? reply.toolCalls.find(item => item.name === IMAGE_TOOL.name) : undefined;
 			if (finalImage && reply.toolCalls.length === 1 && left() >= MIN_SECONDS) return drawImage(cfg, messages, finalImage, reply.text, left);
 			break;
 		}
@@ -469,9 +510,11 @@ export async function run() {
 		log.info(`${outcome.kind === "image" ? "绘图" : ACTION[feature]} ${cfg.label ?? "-"} ${cfg.model ?? "-"} ${outcome.ok ? "成功" : `失败：${outcome.error}`} · ${ms} 毫秒 · ${outcome.text.length} 字`);
 
 		if (outcome.ok) {
-			// 模型看不见照片就不存：存了也用不上，还占着本地存储
+			// 模型看不见照片就不存：存了也用不上，还占着本地存储；生成图只存本地引用，供追问连续改图使用
 			const talk = cfg.vision ? messages : stripImages(messages, IMAGE_GONE);
-			rememberConversation(session.id, [...talk, { role: "assistant", parts: [{ type: "text", text: outcome.text }] }]);
+			const assistantParts = [{ type: "text", text: outcome.text }];
+			if (outcome.kind === "image" && outcome.image?.id) assistantParts.push({ type: "image_ref", id: outcome.image.id, mime: outcome.image.mime });
+			rememberConversation(session.id, [...talk, { role: "assistant", parts: assistantParts }]);
 		}
 
 		const continueUrl = cfg.site || FALLBACK_SITE;

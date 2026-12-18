@@ -148,3 +148,16 @@ test("视觉智能提示词：和系统提示词一样（保留引号、换行�
 	assert.match(check("VisionPrompt", "x".repeat(8001)).error, /视觉智能提示词太长了，最多 8000/);
 	assert.ok(!check("VisionPrompt", "x".repeat(8001)).error.includes("系统提示词"));
 });
+
+test("思考强度（对话与绘图）：允许留空、标准档位和自定义 ASCII 文本；空格、中文、换行和超长拒绝", () => {
+	for (const name of ["ThinkingLevel", "ImageThinkingLevel"]) {
+		assert.deepEqual(check(name, ""), { value: "" });
+		assert.deepEqual(check(name, " high "), { value: "high" });
+		assert.deepEqual(check(name, "between_tools"), { value: "between_tools" });
+		assert.deepEqual(check(name, "2048"), { value: "2048" });
+		assert.match(check(name, "high level").error, /只能填英文字母、数字、下划线或短横线/);
+		assert.match(check(name, "高思考").error, /只能填英文字母、数字、下划线或短横线/);
+		assert.match(check(name, "low\nhigh").error, /不能有换行或特殊字符/);
+		assert.match(check(name, "a".repeat(41)).error, /太长了，最多 40/);
+	}
+});

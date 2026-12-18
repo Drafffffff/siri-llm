@@ -34,7 +34,8 @@ export const ARGUMENTS = [
 	{ name: "RelayKey", value: "", desc: ["[中转] 密钥", "自己搭的中转不需要密钥时可以留空。"] },
 	{ name: "RelayModel", value: "", desc: ["[中转] 模型名称", "按中转给的名称填写，必填。"] },
 	{ name: "RelayFormat", value: "openai", options: ["openai", "responses", "anthropic"], desc: ["[中转] 接口格式", "    ├ openai: OpenAI Chat 格式（/chat/completions）", "    ├ responses: OpenAI Responses 格式（/responses，支持 GPT 联网）", "    └ anthropic: Claude 格式（/messages，支持 Claude/Gemini 联网）", "不确定就保持 openai。"] },
-	{ name: "WebSearch", value: "0", options: ON_OFF, desc: ["[联网] 联网搜索", "    ├ 1: 先上网搜索再回答并附来源卡片", "    └ 0: 不联网（默认）", "支持 Responses、Claude 格式（含中转/自定义）以及 DeepSeek deepseek-flash。"] },
+	{ name: "ThinkingLevel", value: "", desc: ["[对话] 思考强度", "留空按内置自动策略；支持模型对应的档位（如 minimal / low / medium / high / xhigh / max / none / off）或自定义值。"] },
+	{ name: "WebSearch", value: "0", options: ON_OFF, desc: ["[联网] 联网搜索", "    ├ 1: Siri 对话和视觉智能先上网搜索再回答并附来源卡片", "    └ 0: 不联网（默认）", "支持内置 Grok / Claude / ChatGPT / Gemini / DeepSeek（deepseek-flash），以及 Responses / Claude 格式的中转与自定义服务商。"] },
 	{ name: "TavilySearch", value: "0", options: ON_OFF, desc: ["[联网] Tavily 联网搜索", "    ├ 1: 通过 Tavily 搜索并附来源卡片（通用，支持所有可调用工具的模型）", "    └ 0: 关闭（默认）", "需填写 TavilyKey。开启后优先于服务商自带联网搜索，可与画图同时使用。"] },
 	{ name: "TavilyKey", value: "", desc: ["[联网] Tavily 密钥", "在 app.tavily.com 创建（tvly- 开头），配合 TavilySearch 使用。"] },
 	{
@@ -43,6 +44,7 @@ export const ARGUMENTS = [
 		desc: ["[画图] 用哪一家画图", "    ├ grok", "    ├ openai", "    ├ gemini", "    └ relay: 用上面中转的地址和密钥", "留空表示不画图。", "密钥用上面对应那一家的。", "对话模型需要支持工具调用。"],
 	},
 	{ name: "ImageModel", value: "", desc: ["[画图] 模型名称", "留空用默认。用 relay 画图时必填。"] },
+	{ name: "ImageThinkingLevel", value: "", desc: ["[画图] 思考强度", "留空按内置自动策略（Nano Banana 默认 minimal）；支持模型对应档位或自定义值。"] },
 	{ name: "SystemPrompt", value: "", desc: ["[通用] 系统提示词", "留空用内置的。", "里面不要出现英文双引号。"] },
 	{ name: "ComposePrompt", value: "", desc: ["[创作] 系统提示词", "写作工具里的「撰写」用。留空用内置的。", "里面不要出现英文双引号。", "输出格式的要求（正文加三条修改建议）会自动附在后面，不用写。"] },
 	{ name: "VisionPrompt", value: "", desc: ["[视觉智能] 系统提示词", "相机识图用。留空用内置的。", "里面不要出现英文双引号。"] },

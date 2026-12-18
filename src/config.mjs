@@ -2,6 +2,7 @@ import { DEFAULT_COMPOSE_PROMPT } from "./compose.mjs";
 import { customProviderId, parseProviderId, readCustom, resolveCustom } from "./custom.mjs";
 import { DEFAULT_VISION_PROMPT } from "./vision.mjs";
 import { DEFAULT_PROVIDER, PROVIDERS, resolveProviderName, resolveServerTools } from "./providers.mjs";
+import { buildChatThinkingBody, buildImageThinkingExtra, findThinkingEntry } from "./thinking.mjs";
 import { isGeminiURL, normalizeRelayURL } from "./urls.mjs";
 
 export { normalizeRelayURL };
@@ -10,7 +11,7 @@ export { normalizeRelayURL };
 const PROMPT_BASE = ["你是 iPhone 上 Siri 背后的智能助手。用户用什么语言提问就用什么语言回答，直接给出结果，不要寒暄和自我介绍。", "回答排版简洁，不要使用 emoji。", "写作类请求（小说、文章、文案等）直接写出完整内容，不要先反问需求。"];
 const PROMPT_TRIGGER = "用户是对 Siri 说「问千问」「让千问……」「帮我问千问……」这类话来唤起你的。这只是唤起方式，请忽略这些说法，直接回答问题本身，不要说你没法向千问提问。";
 const PROMPT_TIME = "回答日期、星期、时间、节日、农历之类的问题时，以系统提示最后给出的「当前时间」为准，那是用户手机上的时间。";
-const PROMPT_DRAW = "用户要求画图、生成图片、换一张图，或修改、重绘已提供的照片时，调用 generate_image 工具。";
+const PROMPT_DRAW = "用户要求画图、生成图片、换一张图，或修改、重绘已提供的照片或之前生成的图片时，调用 generate_image 工具。";
 const PROMPT_NO_DRAW = "你不能直接画图。用户要求画图时，如实说明，并给一段可以交给绘图工具的提示词。";
 const PROMPT_SEARCH = "需要查询最新资讯、实时信息、天气、价格或不确定的现实时，调用 tavily_search 工具上网搜索，再结合搜索结果简洁作答。";
 const PROMPT_VIDEO = "用户要求生成视频时，说明目前无法生成视频，并给一段可以交给视频工具的提示词。";
@@ -93,10 +94,14 @@ export const IMAGE_PROVIDERS = Object.keys(PROVIDERS).filter(name => PROVIDERS[n
 /** Imagen 已从 Gemini API 下线，发过去只会 404；Google 的地址配了 imagen 模型时，直接说明该换什么 */
 const imagenGone = (baseURL, model) => (isGeminiURL(baseURL) && /^(?:models\/)?imagen/i.test(model) ? "Imagen 系列已经从 Gemini API 下线，请把绘图模型（ImageModel）改成 gemini-nano-banana-3。" : "");
 
-/** 画图请求的额外参数：gpt-image 默认要 JPEG。官方预设自带；中转和自定义服务商是默认值（记在 optionalExtra），上游不认时 generateImage 会去掉它重试 */
-function imageExtra(baseURL, model, own = {}) {
-	const soft = !isGeminiURL(baseURL) && /^gpt-image/i.test(model) && !("output_format" in own) ? { output_format: "jpeg" } : {};
-	return { extra: { ...soft, ...own }, ...(Object.keys(soft).length > 0 && { optionalExtra: Object.keys(soft) }) };
+/** 画图请求的额外参数：gpt-image 默认要 JPEG；Gemini 绘图按依据表的自动预设（如 Nano Banana 3 默认 MINIMAL）提速（均标为 optionalExtra）。模型允许调整时，用户显式配置的 ImageThinkingLevel 优先 */
+function imageExtra(baseURL, model, own = {}, thinkingLevel = "") {
+	const entry = findThinkingEntry(model, "image");
+	const adjustable = !entry?.unsupported && !entry?.fixed;
+	const explicit = adjustable ? buildImageThinkingExtra(baseURL, thinkingLevel) : null;
+	const autoThinking = adjustable && isGeminiURL(baseURL) && !explicit && !("thinkingConfig" in own) ? entry?.preset : "";
+	const soft = autoThinking ? buildImageThinkingExtra(baseURL, autoThinking) : !isGeminiURL(baseURL) && /^gpt-image/i.test(model) && !("output_format" in own) ? { output_format: "jpeg" } : {};
+	return { extra: { ...soft, ...own, ...explicit }, ...(Object.keys(soft).length > 0 && { optionalExtra: Object.keys(soft) }) };
 }
 
 /**
@@ -123,7 +128,7 @@ function resolveImage(args) {
 	const gone = imagenGone(baseURL, model);
 	if (gone) return failed(gone);
 	if (!key && name !== "relay") return failed(`${preset.label} 的密钥（${preset.arg}Key）没填，画图要用它。`);
-	return { ok: true, provider: name, label: preset.label, baseURL, key, model, ...imageExtra(baseURL, model, preset.image.body?.(model)) };
+	return { ok: true, provider: name, label: preset.label, baseURL, key, model, ...imageExtra(baseURL, model, preset.image.body?.(model), text("ImageThinkingLevel")) };
 }
 
 /**
@@ -150,7 +155,7 @@ function resolveCustomImage(args, id) {
 		baseURL,
 		key: profile.key,
 		model,
-		...imageExtra(baseURL, model),
+		...imageExtra(baseURL, model, {}, args.ImageThinkingLevel ?? ""),
 		...(profile.userAgent && { userAgent: profile.userAgent }),
 		...(Object.keys(profile.headers).length > 0 && { headers: profile.headers }),
 	};
@@ -159,7 +164,7 @@ function resolveCustomImage(args, id) {
 /**
  * 只整理绘图配置，不要求对话配置完整。设置面板单独测试绘图、列出绘图模型时用。
  * @param {Record<string, string>} args 参数
- * @returns {ReturnType<typeof resolveImage>} null 表示没开画图（resolveConfig(args).image 在联网搜索打开时也是 null，这里不管联网）
+ * @returns {ReturnType<typeof resolveImage>} null 表示没开画图
  */
 export const resolveImageConfig = args => resolveImage(args);
 
@@ -240,17 +245,20 @@ export function resolveConfig(args) {
 	if (!name) return { ok: false, error: `Provider 填得不对（${text("Provider")}）。可以填：${Object.keys(PROVIDERS).join("、")}` };
 
 	const customId = parseProviderId(name);
-	const base = customId ? resolveCustom(args, customId) : resolveBuiltin(name, text);
-	if (!base.ok) return base;
+	const resolved = customId ? resolveCustom(args, customId) : resolveBuiltin(name, text);
+	if (!resolved.ok) return resolved;
+	const thinkingBody = buildChatThinkingBody(resolved, text("ThinkingLevel"));
+	const mergedBody = customId ? { ...thinkingBody, ...resolved.body } : { ...resolved.body, ...thinkingBody };
+	const base = Object.keys(mergedBody).length > 0 ? { ...resolved, body: mergedBody } : resolved;
 
 	const tavily = resolveTavily(args);
 	// 开启 Tavily 后优先使用 Tavily，避免与上游原生 serverTools 联网搜索冲突或和画图互斥
 	const search = !tavily?.ok && text("WebSearch") === "1" ? resolveServerTools(base) : null;
-	const image = search?.exclusive ? null : resolveImage(args);
+	const image = resolveImage(args);
 	const maxTokens = Number.parseInt(text("MaxTokens"), 10);
 	return {
 		...base,
-		...(search && { serverTools: search.tools }),
+		...(search && { serverTools: search.tools, ...(search.exclusive && { toolsExclusive: true }) }),
 		maxTokens: maxTokens > 0 ? maxTokens : undefined,
 		timeout: Math.min(TIMEOUT.max, Math.max(TIMEOUT.min, Number.parseInt(text("Timeout"), 10) || TIMEOUT.default)),
 		policy: text("Policy") || undefined,

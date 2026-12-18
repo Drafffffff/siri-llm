@@ -73,7 +73,7 @@ test("选一个模板：新建一份并选用它（只是草稿），对话模�
 	panel.go("模型");
 	await addFrom(panel, "OpenRouter");
 	assert.equal(panel.sheet(), null, "选完就收起");
-	assert.deepEqual(panel.labels(CARD), ["服务商", "名称", "接口格式", "地址", "模型", "密钥", "高级选项"]);
+	assert.deepEqual(panel.labels(CARD), ["服务商", "名称", "接口格式", "地址", "模型", "思考强度", "密钥", "高级选项"]);
 	assert.equal(panel.value(CARD, "服务商"), "OpenRouter");
 	assert.equal(panel.input(CARD, "名称").value, "OpenRouter");
 	assert.equal(panel.value(CARD, "接口格式"), "OpenAI 兼容");
@@ -191,7 +191,7 @@ test("高级选项：默认折叠，摘要写「默认」；点开有识图能�
 	panel.row(CARD, "高级选项").click();
 	assert.equal(panel.row(CARD, "高级选项").getAttribute("aria-expanded"), "true");
 	assert.match(panel.section(CARD).querySelector(".foot").textContent, /「长度字段」只在设置了回答长度上限时才会用到。/);
-	assert.deepEqual(panel.labels(CARD), ["服务商", "名称", "接口格式", "地址", "模型", "密钥", "高级选项", "识图能力", "User-Agent", "长度字段"]);
+	assert.deepEqual(panel.labels(CARD), ["服务商", "名称", "接口格式", "地址", "模型", "思考强度", "密钥", "高级选项", "识图能力", "User-Agent", "长度字段"]);
 	assert.equal(panel.value(CARD, "识图能力"), "自动（按能识图处理）");
 	assert.equal(panel.input(CARD, "User-Agent").attrs.placeholder, USER_AGENT);
 	assert.equal(panel.value(CARD, "长度字段"), "默认（max_tokens）");
@@ -262,7 +262,7 @@ test("删除：先确认，点取消什么都不变；新建还没保存的删�
 	await panel.settle();
 	assert.equal(panel.barShown(), false, "新建的没保存过，删掉就什么都没留下");
 	assert.equal(panel.value(CARD, "服务商"), "Grok");
-	assert.deepEqual(panel.labels(CARD), ["服务商", "模型", "密钥"]);
+	assert.deepEqual(panel.labels(CARD), ["服务商", "模型", "思考强度", "密钥"]);
 });
 
 test("删除已经保存的：只改草稿，点「放弃」能恢复，点「保存」才真的删（设置和密钥都清掉，选用的服务商退回 Grok，指向它的绘图也取消）", async t => {
@@ -317,7 +317,7 @@ test("Provider 还指着一份已经删掉的自定义服务商：下拉框显�
 	assert.match(panel.section(CARD).querySelector(".foot").textContent, /这个服务商已经删除了，请重新选一家。/);
 
 	panel.choose(panel.select(CARD, "服务商"), "claude");
-	assert.deepEqual(panel.labels(CARD), ["服务商", "模型", "密钥"]);
+	assert.deepEqual(panel.labels(CARD), ["服务商", "模型", "思考强度", "密钥"]);
 	assert.equal(panel.barCount(), "1 项未保存");
 });
 
@@ -375,7 +375,7 @@ test("用自定义服务商画图：和对话是同一份时共用密钥；「�
 	panel.row(CARD, "高级选项").click();
 	panel.type(panel.areaOf(CARD, "额外请求头"), "X-A: 1");
 	panel.choose(panel.select("绘图", "服务商"), optionValue(panel.select("绘图", "服务商"), "OpenAI 兼容"));
-	assert.deepEqual(panel.labels("绘图"), ["服务商", "模型"], "和对话是同一份，不用再填一遍密钥");
+	assert.deepEqual(panel.labels("绘图"), ["服务商", "模型", "思考强度"], "和对话是同一份，不用再填一遍密钥");
 	assert.match(panel.section("绘图").querySelector(".foot").textContent, /和对话用的是同一把密钥/);
 	assert.equal(panel.input("绘图", "模型").attrs.placeholder, "必填");
 

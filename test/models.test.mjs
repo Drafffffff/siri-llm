@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { surge } from "./surge-global.mjs";
 import { UpstreamError, apiRoot, authHeaders } from "../src/llm.mjs";
-import { buildModelsRequest, isChatModel, listModels, parseModels } from "../src/models.mjs";
+import { buildModelsRequest, isChatModel, listModels, parseModels, parseModelsWithMeta } from "../src/models.mjs";
 import { reply, startUpstream } from "./helpers.mjs";
 
 test("apiRoot：去掉末尾的 /chat/completions 或 /messages 和多余的斜杠，其余原样", () => {
@@ -109,4 +109,22 @@ test("isChatModel：画图模型（含 Nano Banana 和 Gemini 的 -image 系列�
 		assert.equal(isChatModel(id), false, id);
 	}
 	for (const id of ["gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.1-pro", "gpt-6-luna", "gpt-6.2-sol", "grok-4.7", "claude-sonnet-5-5", "deepseek-flash", "deepseek-v4-pro"]) assert.equal(isChatModel(id), true, id);
+});
+
+test("buildModelsRequest / parseModelsWithMeta：Gemini 原生模型列表与思考能力元数据提取", () => {
+	const gem = buildModelsRequest({ format: "gemini", provider: "gemini", baseURL: "https://generativelanguage.googleapis.com/v1beta/openai", key: "AIza-1" });
+	assert.equal(gem.url, "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000");
+	assert.equal(gem.headers["x-goog-api-key"], "AIza-1");
+
+	const { models, meta } = parseModelsWithMeta(
+		200,
+		JSON.stringify({
+			models: [
+				{ name: "models/gemini-4-hydrogen", thinking: true },
+				{ name: "models/gemini-2.0-flash", thinking: false },
+			],
+		}),
+	);
+	assert.deepEqual(models, ["gemini-2.0-flash", "gemini-4-hydrogen"]);
+	assert.deepEqual(meta, { "gemini-2.0-flash": { thinking: false }, "gemini-4-hydrogen": { thinking: true } });
 });

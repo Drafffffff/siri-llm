@@ -60,7 +60,7 @@ test("state：服务商清单包含每家的默认模型、能不能画图、能
 		["grok", "claude", "openai", "gemini", "deepseek", "relay"],
 	);
 	const by = id => providers.find(item => item.id === id);
-	assert.deepEqual(by("grok"), { id: "grok", label: "Grok", arg: "Grok", model: "grok-4.7", relay: false, balance: false, image: { model: "grok-imagine-image-2.0" } });
+	assert.deepEqual(by("grok"), { id: "grok", label: "Grok", arg: "Grok", format: "responses", model: "grok-4.7", relay: false, balance: false, image: { model: "grok-imagine-image-2.0" } });
 	assert.equal(by("deepseek").balance, true);
 	assert.equal(by("deepseek").image, null);
 	assert.equal(by("claude").image, null);
@@ -553,8 +553,9 @@ test("联网搜索开关：state 里默认是 0（没填、填空、填别的都
 	assert.equal(view.values.WebSearch, "1");
 	const cfg = resolveConfig(loadArgs());
 	assert.equal(cfg.serverTools.length, 2);
-	assert.equal(cfg.image, null);
-	assert.equal(view.config.image.ok, true, "面板上的绘图配置不受影响，只是联网时不用");
+	assert.equal(cfg.toolsExclusive, true);
+	assert.equal(cfg.image.ok, true);
+	assert.equal(view.config.image.ok, true, "面板上的绘图配置不受影响");
 	await rejects(api("save", { set: { WebSearch: "maybe" } }), 400, /开关只能填 1/);
 	view = await api("save", { remove: ["WebSearch"] });
 	assert.equal(view.values.WebSearch, "0");

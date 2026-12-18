@@ -9,14 +9,16 @@ import { CUSTOM_FIELDS, FORMATS, MAX_CUSTOM, TEMPLATES, customName, parseIds, pa
 import { describeFeatures } from "./features.mjs";
 import { generateImage, inspectImage } from "./image.mjs";
 import { failureText } from "./llm.mjs";
-import { isChatModel, listModels } from "./models.mjs";
+import { isChatModel, listModelsWithMeta } from "./models.mjs";
 import { describeEntry, describeTest } from "./panel.mjs";
 import { DEFAULT_PROVIDER, PROVIDERS, resolveProviderName } from "./providers.mjs";
 import { clearSettings, loadArgs, readSettings, saveSettings } from "./settings.mjs";
 import { isSettingName, normalizeValues } from "./settings-rules.mjs";
 import { readState, recordTest, resetStats } from "./state.mjs";
 import { testModel } from "./test-model.mjs";
+import { THINKING_CATALOG } from "./thinking.mjs";
 import { searchTavily } from "./tools.mjs";
+import { isGeminiURL } from "./urls.mjs";
 import { DEFAULT_VISION_PROMPT } from "./vision.mjs";
 
 /**
@@ -55,10 +57,10 @@ const SECRET_NAMES = new Set([...Object.values(PROVIDERS).map(({ arg }) => `${ar
 
 /**
  * 给前端用的服务商清单。
- * @returns {{id:string,label:string,arg:string,model:string,relay:boolean,balance:boolean,image:{model:string}|null}[]} 服务商
+ * @returns {{id:string,label:string,arg:string,format:string,model:string,relay:boolean,balance:boolean,image:{model:string}|null}[]} 服务商
  */
 const describeProviders = () =>
-	Object.entries(PROVIDERS).map(([id, { label, arg, model, image }]) => ({ id, label, arg, model, relay: id === "relay", balance: supportsBalance({ provider: id }), image: image ? { model: image.model } : null }));
+	Object.entries(PROVIDERS).map(([id, { label, arg, format, model, image }]) => ({ id, label, arg, format, model, relay: id === "relay", balance: supportsBalance({ provider: id }), image: image ? { model: image.model } : null }));
 
 /**
  * 把配置的结果整理成给前端看的一小段（不含密钥）。
@@ -147,6 +149,7 @@ export function buildView() {
 		formats: FORMATS,
 		customFields: CUSTOM_FIELDS,
 		templates: TEMPLATES,
+		thinkingCatalog: THINKING_CATALOG,
 		features,
 		stats,
 		history: records.map(describeEntry),
@@ -232,15 +235,16 @@ async function models({ values, target }) {
 		const image = resolveImageConfig(args);
 		if (!image) return { ok: false, error: "还没有选绘图的服务商。" };
 		if (!image.ok) return { ok: false, error: plain(image.error) };
-		// 画图接口是 OpenAI 风格的，列模型也用 OpenAI 的写法
-		source = { ...image, format: "openai", ...(args.Policy && { policy: args.Policy }) };
+		// Google 地址走原生 Gemini 模型列表，其余画图接口走 OpenAI 风格
+		source = { ...image, format: isGeminiURL(image.baseURL) ? "gemini" : "openai", ...(args.Policy && { policy: args.Policy }) };
 	} else {
 		source = resolveConfig(args);
 		if (!source.ok) return { ok: false, error: plain(source.error) };
 	}
 	try {
-		const all = await listModels(source, { timeout: WAIT.models });
-		return target === "image" ? { ok: true, models: all, hidden: [] } : { ok: true, models: all.filter(isChatModel), hidden: all.filter(id => !isChatModel(id)) };
+		const { models: all, meta } = await listModelsWithMeta(source, { timeout: WAIT.models });
+		const extra = Object.keys(meta).length > 0 ? { meta } : {};
+		return target === "image" ? { ok: true, models: all, hidden: [], ...extra } : { ok: true, models: all.filter(isChatModel), hidden: all.filter(id => !isChatModel(id)), ...extra };
 	} catch (error) {
 		return { ok: false, error: failureText(error) };
 	}

@@ -49,7 +49,7 @@ test("打包文件：五个脚本，不依赖 Node（没有 require / import / p
 		assert.ok(!/^\s*(import|export)\s/m.test(text), `${name} 不应有 ES 模块语句`);
 		assert.ok(!text.includes("node-fetch") && !text.includes("fetch-cookie"), `${name} 不应带进 Node 专用依赖`);
 		assert.ok(!/[^\x00-\x7f]/.test(text), `${name} 应该只含 ASCII（中文被转义），避免编码问题`);
-		assert.ok(text.length < 200_000, `${name} 太大：${text.length}`);
+		assert.ok(text.length < 260_000, `${name} 太大：${text.length}`);
 	}
 });
 
